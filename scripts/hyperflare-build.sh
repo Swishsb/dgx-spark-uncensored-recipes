@@ -32,36 +32,66 @@ if ! pkg-config --exists openssl liburing 2>/dev/null; then
   echo "      If the build fails, run: sudo apt-get install -y libssl-dev python3-dev liburing-dev" >&2
 fi
 
+NVCC_REL="$(nvcc --version 2>/dev/null | sed -nE 's/.*release ([0-9]+)\.([0-9]+).*/\1.\2/p' | head -n1)"
+if [[ -n "$NVCC_REL" ]]; then
+  NVCC_MAJ="${NVCC_REL%%.*}"
+  NVCC_MIN="${NVCC_REL##*.}"
+  if (( NVCC_MAJ < 13 || (NVCC_MAJ == 13 && NVCC_MIN < 2) )); then
+    echo "ERROR: CUDA toolkit nvcc ${NVCC_REL} detected, but NVIDIA HyperFlare requires CUDA 13.2+ (install cuda-toolkit-13-2)." >&2
+    exit 1
+  fi
+fi
+
 mkdir -p "$FLARE_ROOT"
 cd "$FLARE_ROOT"
 
-echo "=== 1. Clone/update & build official NVIDIA/hyperflare-inference (main) ==="
+_checkout_ref() {
+  local dir="$1" ref="$2"
+  (
+    cd "$dir"
+    git fetch --tags origin
+    if git show-ref --verify --quiet "refs/remotes/origin/${ref}"; then
+      git checkout -B "$ref" "origin/${ref}"
+    else
+      git checkout --detach "$ref"
+    fi
+  )
+}
+
+echo "=== 1. Clone/update & build official NVIDIA/hyperflare-inference (${HYPERFLARE_REF}) ==="
 if [[ ! -d "$FLARE_ROOT/hyperflare" ]]; then
   git clone https://github.com/NVIDIA/hyperflare-inference.git "$FLARE_ROOT/hyperflare"
-else
-  (cd "$FLARE_ROOT/hyperflare" && git fetch origin && git checkout main && git pull --ff-only)
 fi
+_checkout_ref "$FLARE_ROOT/hyperflare" "$HYPERFLARE_REF"
 (
   cd "$FLARE_ROOT/hyperflare/flare-cli"
   cargo build --release --locked
 )
 
-echo "=== 2. Clone/update & sync official local-inference-lab/hyperflare-recipes (main) ==="
+echo "=== 2. Clone/update & sync official local-inference-lab/hyperflare-recipes (${RECIPES_REF}) ==="
 if [[ ! -d "$FLARE_ROOT/recipes" ]]; then
   git clone https://github.com/local-inference-lab/hyperflare-recipes.git "$FLARE_ROOT/recipes"
-else
-  (cd "$FLARE_ROOT/recipes" && git fetch origin && git checkout main && git pull --ff-only)
 fi
+_checkout_ref "$FLARE_ROOT/recipes" "$RECIPES_REF"
 
 (
   cd "$FLARE_ROOT/recipes"
   # Match upstream scripts/dev_env.py build env so flashinfer-python builds cleanly without pip isolation issues.
   export BUILD_NVEP=0
   export FLASHINFER_BUILD_NO_PIP=1
-  if [[ -x .venv/bin/python && -f scripts/dev_env.py ]]; then
-    .venv/bin/python scripts/dev_env.py upgrade
+  if [[ "$HYPERFLARE_REF" == "main" && "$RECIPES_REF" == "main" ]]; then
+    if [[ -x .venv/bin/python && -f scripts/dev_env.py ]]; then
+      .venv/bin/python scripts/dev_env.py upgrade
+    else
+      uv sync --extra test
+    fi
   else
+    # Honor pinned RECIPES_REF lockfile; when HYPERFLARE_REF is pinned, also link
+    # ignition + flare-heliopause from the pinned local hyperflare checkout.
     uv sync --extra test
+    if [[ "$HYPERFLARE_REF" != "main" && -x .venv/bin/python && -f scripts/dev_env.py ]]; then
+      .venv/bin/python scripts/dev_env.py link --no-sync --flare "$FLARE_ROOT/hyperflare"
+    fi
   fi
 )
 

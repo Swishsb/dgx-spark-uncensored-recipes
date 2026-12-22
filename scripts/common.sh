@@ -61,12 +61,15 @@ MODEL="${MODEL:-nano}"
 
 # Model 1: Mistral 5 Nano Uncensored (~63.3 GB, native lossless MXFP4/MXFP8/BF16)
 NANO_HF_REPO="${NANO_HF_REPO:-${HF_REPO:-OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored}}"
+NANO_HF_REVISION="${NANO_HF_REVISION:-}"
 NANO_MODEL_DIR="$(_abs_path "${NANO_MODEL_DIR:-${MODEL_DIR:-$HOME/models/nemochonk-openuncensored}}")"
 NANO_SERVED_NAME="${NANO_SERVED_NAME:-nemochonk-nano}"
 
 # Model 2: Meta Muse Glimmer 1.5 30B QAT NVFP4 Abliterated (~17.4 GB + ~1.9 GB DFlash-2 assistant)
 GLIMMER_HF_REPO="${GLIMMER_HF_REPO:-satellitedown/Muse-Glimmer-1.5-30B-NVFP4-Abliterated}"
+GLIMMER_HF_REVISION="${GLIMMER_HF_REVISION:-}"
 GLIMMER_ASSISTANT_REPO="${GLIMMER_ASSISTANT_REPO:-meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant}"
+GLIMMER_ASSISTANT_REVISION="${GLIMMER_ASSISTANT_REVISION:-}"
 GLIMMER_MODEL_DIR="$(_abs_path "${GLIMMER_MODEL_DIR:-$HOME/models/muse-glimmer-1.5-nvfp4-abliterated}")"
 GLIMMER_SERVED_NAME="${GLIMMER_SERVED_NAME:-muse-glimmer-1.5}"
 
@@ -117,6 +120,8 @@ fi
 IMAGE="${IMAGE:-vllm/vllm-openai:nightly}"
 PULL_IMAGE="${PULL_IMAGE:-1}"
 CONTAINER_NAME="${CONTAINER_NAME:-spark-vllm}"
+DOCKER_GPU_MODE="${DOCKER_GPU_MODE:-auto}"
+DOCKER_RESTART_POLICY="${DOCKER_RESTART_POLICY:-unless-stopped}"
 # Nano vLLM defaults (verified DGX Spark)
 GPU_MEMORY_UTILIZATION="${GPU_MEMORY_UTILIZATION:-0.65}"
 MAX_MODEL_LEN="${MAX_MODEL_LEN:-262144}"
@@ -131,6 +136,8 @@ TEXT_ONLY="${TEXT_ONLY:-0}"
 # Official NVIDIA HyperFlare settings (shared build for both models)
 FLARE_ROOT="$(_abs_path "${FLARE_ROOT:-$HOME/dgx-spark-flare}")"
 FLARE_SERVICE="${FLARE_SERVICE:-spark-hyperflare}"
+HYPERFLARE_REF="${HYPERFLARE_REF:-main}"
+RECIPES_REF="${RECIPES_REF:-main}"
 FLARE_MODE="${FLARE_MODE:-OPT1}"
 FLARE_MEMORY_LIMIT="${FLARE_MEMORY_LIMIT:-110G}"
 FLARE_SCHEDULER_POLICY="${FLARE_SCHEDULER_POLICY:-balanced}"

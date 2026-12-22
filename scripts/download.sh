@@ -23,7 +23,12 @@ download_nano() {
   echo "  Repo: $NANO_HF_REPO -> $NANO_MODEL_DIR"
   echo "  Note: Excluding abliteration_edit.safetensors (~1 MB metadata; edit is baked into the 4 shards)."
 
+  local rev_args=()
+  if [[ -n "$NANO_HF_REVISION" ]]; then
+    rev_args=(--revision "$NANO_HF_REVISION")
+  fi
   _hf_download "$NANO_HF_REPO" \
+    ${rev_args[@]+"${rev_args[@]}"} \
     --exclude "abliteration_edit.safetensors" \
     --local-dir "$NANO_MODEL_DIR"
 
@@ -53,7 +58,12 @@ download_glimmer() {
   echo "  Repo: $GLIMMER_HF_REPO -> $GLIMMER_MODEL_DIR"
   echo "  Note: Excluding oblique-ablation.safetensors (low-rank metadata; edit is baked into shard 1)."
 
+  local rev_args=()
+  if [[ -n "$GLIMMER_HF_REVISION" ]]; then
+    rev_args=(--revision "$GLIMMER_HF_REVISION")
+  fi
   _hf_download "$GLIMMER_HF_REPO" \
+    ${rev_args[@]+"${rev_args[@]}"} \
     --exclude "oblique-ablation.safetensors" \
     --local-dir "$GLIMMER_MODEL_DIR"
 
@@ -61,7 +71,12 @@ download_glimmer() {
 
   echo "=== Downloading paired 5-layer DFlash-2 Assistant (~1.9 GB) ==="
   echo "  Repo: $GLIMMER_ASSISTANT_REPO -> $GLIMMER_MODEL_DIR/assistant"
+  local asst_rev_args=()
+  if [[ -n "$GLIMMER_ASSISTANT_REVISION" ]]; then
+    asst_rev_args=(--revision "$GLIMMER_ASSISTANT_REVISION")
+  fi
   _hf_download "$GLIMMER_ASSISTANT_REPO" \
+    ${asst_rev_args[@]+"${asst_rev_args[@]}"} \
     --local-dir "$GLIMMER_MODEL_DIR/assistant"
 
   local required_model=(

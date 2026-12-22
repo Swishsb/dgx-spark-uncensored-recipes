@@ -60,10 +60,18 @@ done
 # Docker is only required for vLLM Nightly (not NVIDIA HyperFlare).
 if command -v docker >/dev/null 2>&1; then
   if docker info >/dev/null 2>&1; then
-    if docker info --format '{{json .Runtimes}}' 2>/dev/null | grep -qi "nvidia"; then
+    HAS_CDI=0
+    if command -v nvidia-ctk >/dev/null 2>&1 && nvidia-ctk cdi list 2>/dev/null | grep -q "nvidia.com/gpu=all"; then
+      HAS_CDI=1
+    elif [[ -f /etc/cdi/nvidia.yaml || -f /var/run/cdi/nvidia.yaml ]]; then
+      HAS_CDI=1
+    fi
+    if (( HAS_CDI == 1 )); then
+      ok "Docker daemon reachable with NVIDIA CDI (nvidia.com/gpu=all; ready for vLLM Nightly)"
+    elif docker info --format '{{json .Runtimes}}' 2>/dev/null | grep -qi "nvidia"; then
       ok "Docker daemon reachable with NVIDIA runtime (ready for vLLM Nightly)"
     else
-      warn "Docker daemon reachable, but NVIDIA Container Toolkit runtime was not detected (needed for vLLM --gpus all)"
+      warn "Docker daemon reachable, but neither NVIDIA CDI nor NVIDIA Container Toolkit runtime was detected (needed for vLLM)"
     fi
   else
     if [[ "${REQUIRE_DOCKER:-0}" == "1" ]]; then
@@ -135,6 +143,16 @@ if (( ${#MISSING_FLARE[@]} == 0 )); then
   CARGO_MINOR="${CARGO_VER#*.}"; CARGO_MINOR="${CARGO_MINOR%%.*}"
   if [[ "$CARGO_MAJOR" =~ ^[0-9]+$ && "$CARGO_MINOR" =~ ^[0-9]+$ ]] && (( CARGO_MAJOR < 1 || (CARGO_MAJOR == 1 && CARGO_MINOR < 88) )); then
     warn "cargo ${CARGO_VER} is older than 1.88 (required by NVIDIA/hyperflare-inference edition 2024). Run ./scripts/install-deps.sh or 'rustup update stable'."
+  fi
+  NVCC_REL="$(nvcc --version 2>/dev/null | sed -nE 's/.*release ([0-9]+)\.([0-9]+).*/\1.\2/p' | head -n1)"
+  if [[ -n "$NVCC_REL" ]]; then
+    NVCC_MAJ="${NVCC_REL%%.*}"
+    NVCC_MIN="${NVCC_REL##*.}"
+    if (( NVCC_MAJ < 13 || (NVCC_MAJ == 13 && NVCC_MIN < 2) )); then
+      warn "CUDA toolkit nvcc is ${NVCC_REL} (< 13.2); NVIDIA HyperFlare requires CUDA 13.2+ (install cuda-toolkit-13-2)"
+    else
+      ok "CUDA toolkit (nvcc): ${NVCC_REL} (>= 13.2)"
+    fi
   fi
   if ! pkg-config --exists openssl liburing 2>/dev/null; then
     warn "Missing libssl-dev and/or liburing-dev headers for HyperFlare (run ./scripts/install-deps.sh or: sudo apt-get install -y libssl-dev liburing-dev python3-dev)"

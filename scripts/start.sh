@@ -102,6 +102,39 @@ for cname in "$CONTAINER_NAME" "nemochonk-nano-vllm" "spark-vllm-glimmer"; do
   fi
 done
 
+# Check for any other active CUDA compute processes holding unified memory
+if [[ "${FORCE:-0}" != "1" ]] && command -v nvidia-smi >/dev/null 2>&1; then
+  ACTIVE_GPU_APPS="$(nvidia-smi --query-compute-apps=pid,process_name,used_memory --format=csv,noheader 2>/dev/null | sed '/^[[:space:]]*$/d' || true)"
+  if [[ -n "$ACTIVE_GPU_APPS" ]]; then
+    echo "ERROR: Another CUDA compute process is currently using the GPU:" >&2
+    echo "$ACTIVE_GPU_APPS" >&2
+    echo "Stop it first to avoid UMA OOM (or set FORCE=1 to override)." >&2
+    exit 1
+  fi
+fi
+
+# Resolve Docker GPU attachment flags (CDI preferred on auto when available)
+DOCKER_GPU_ARGS=()
+case "$DOCKER_GPU_MODE" in
+  cdi)
+    DOCKER_GPU_ARGS=(--device=nvidia.com/gpu=all)
+    ;;
+  gpus)
+    DOCKER_GPU_ARGS=(--gpus all)
+    ;;
+  auto)
+    if (command -v nvidia-ctk >/dev/null 2>&1 && nvidia-ctk cdi list 2>/dev/null | grep -q "nvidia.com/gpu=all") || [[ -f /etc/cdi/nvidia.yaml || -f /var/run/cdi/nvidia.yaml ]]; then
+      DOCKER_GPU_ARGS=(--device=nvidia.com/gpu=all)
+    else
+      DOCKER_GPU_ARGS=(--gpus all)
+    fi
+    ;;
+  *)
+    echo "ERROR: Unknown DOCKER_GPU_MODE='$DOCKER_GPU_MODE' (expected auto, cdi, or gpus)." >&2
+    exit 1
+    ;;
+esac
+
 DOCKER_ENV_ARGS=(-e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True)
 if [[ -n "$API_KEY" ]]; then
   DOCKER_ENV_ARGS+=(-e "VLLM_API_KEY=${API_KEY}")
@@ -110,12 +143,12 @@ fi
 echo "Starting $CONTAINER_NAME ($IMAGE)..."
 echo "  Model:   $MODEL ($MODEL_DIR -> $SERVED_MODEL_NAME)"
 echo "  Listen:  http://${HOST}:${PORT}/v1"
-echo "  Config:  $SUMMARY_CFG"
+echo "  Config:  $SUMMARY_CFG (gpu=${DOCKER_GPU_ARGS[*]}, restart=$DOCKER_RESTART_POLICY)"
 
 docker run -d \
   --name "$CONTAINER_NAME" \
-  --restart unless-stopped \
-  --gpus all \
+  --restart "$DOCKER_RESTART_POLICY" \
+  "${DOCKER_GPU_ARGS[@]}" \
   --ipc=host \
   --network host \
   --ulimit memlock=-1 \

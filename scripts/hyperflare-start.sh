@@ -94,6 +94,17 @@ for svc in "$FLARE_SERVICE" "nemochonk-hyperflare"; do
   systemctl --user reset-failed "${svc}.service" >/dev/null 2>&1 || true
 done
 
+# Check for any other active CUDA compute processes holding unified memory
+if [[ "${FORCE:-0}" != "1" ]] && command -v nvidia-smi >/dev/null 2>&1; then
+  ACTIVE_GPU_APPS="$(nvidia-smi --query-compute-apps=pid,process_name,used_memory --format=csv,noheader 2>/dev/null | sed '/^[[:space:]]*$/d' || true)"
+  if [[ -n "$ACTIVE_GPU_APPS" ]]; then
+    echo "ERROR: Another CUDA compute process is currently using the GPU:" >&2
+    echo "$ACTIVE_GPU_APPS" >&2
+    echo "Stop it first to avoid UMA OOM (or set FORCE=1 to override)." >&2
+    exit 1
+  fi
+fi
+
 CMD=(
   "$FLARE_BIN" run "$PACKAGE"
   --offline
