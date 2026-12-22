@@ -11,8 +11,12 @@ if [[ "$MODEL" == "all" ]]; then
   exit 1
 fi
 
-# Enforce mutual exclusion with NVIDIA HyperFlare on shared 128 GB unified memory.
+# Enforce mutual exclusion with NVIDIA HyperFlare and llama-swap on shared 128 GB unified memory.
 if [[ "${FORCE:-0}" != "1" ]] && command -v systemctl >/dev/null 2>&1; then
+  if systemctl --user is-active --quiet "${LLAMA_SWAP_SERVICE}.service" 2>/dev/null; then
+    echo "ERROR: llama-swap service '${LLAMA_SWAP_SERVICE}.service' is currently running. Stop it first with ./scripts/llama-swap-stop.sh (or set FORCE=1)." >&2
+    exit 1
+  fi
   for svc in "$FLARE_SERVICE" "nemochonk-hyperflare"; do
     if systemctl --user is-active --quiet "${svc}.service" 2>/dev/null; then
       echo "ERROR: HyperFlare service '${svc}.service' is currently running. Stop it first with ./scripts/hyperflare-stop.sh (or set FORCE=1)." >&2

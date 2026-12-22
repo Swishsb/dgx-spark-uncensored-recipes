@@ -70,6 +70,17 @@ MODEL=glimmer ./scripts/hyperflare-start.sh    # serves 'muse-glimmer-1.5'
 * Optional faster non-lossless Nano modes (`--gdp-quantization mxfp8`, BF16 `lm_head` untouched): `MODEL=nano FLARE_MODE=OPT2a` (MTP `k=3`, 52.5–54 tok/s) or `FLARE_MODE=OPT3` (MTP `k=7`, 54–62 tok/s / 78 peak).
 * Optional Glimmer BF16 KV cache (instead of default `fp8`): `MODEL=glimmer GLIMMER_KV_DTYPE=bf16`.
 
+### Optional Step 3A-Swap: Auto-Swap Both HyperFlare Models on `:8000/v1` (`llama-swap`)
+If both `nano` and `glimmer` HyperFlare cores are exported and the user wants automatic on-demand switching (~8–10s swap) directly from any OpenAI/Anthropic client dropdown without SSH:
+```bash
+./scripts/llama-swap-install.sh   # SHA-256 verified official mostlygeek/llama-swap binary
+./scripts/llama-swap-start.sh     # generates $FLARE_ROOT/llama-swap.yaml, validates, starts spark-llama-swap.service
+```
+* Automatically stops any standalone `spark-hyperflare.service` first and enforces mutual exclusion with vLLM / stray GPU processes.
+* Advertises both `nemochonk-nano` and `muse-glimmer-1.5` on `:8000/v1` (Web UI at `:8000/ui/`).
+* Verify both models auto-swap cleanly: `MODEL=nano ./scripts/verify.sh && MODEL=glimmer ./scripts/verify.sh`.
+* To stop: `./scripts/llama-swap-stop.sh`.
+
 ## Step 3B: Start Official vLLM Nightly (Fastest 5-Min Docker Alternative)
 Requires Docker + NVIDIA CDI (`nvidia.com/gpu=all`, auto-detected) or NVIDIA Container Toolkit (`--gpus all`). Override via `DOCKER_GPU_MODE=auto|cdi|gpus`.
 

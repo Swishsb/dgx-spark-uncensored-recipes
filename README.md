@@ -65,6 +65,27 @@ MODEL=glimmer ./scripts/hyperflare-start.sh && MODEL=glimmer ./scripts/verify.sh
 ./scripts/hyperflare-stop.sh
 ```
 
+### Optional: Automatic On-Demand Model Swapping (`llama-swap`)
+Because HyperFlare cold-boots exported cores in **~8–10 seconds**, you can put [`llama-swap`](https://github.com/mostlygeek/llama-swap) in front of your exported Nano + Glimmer cores on `:8000/v1`:
+- `/v1/models` advertises **both** `nemochonk-nano` and `muse-glimmer-1.5` simultaneously (plus a status Web UI at `http://<spark-ip>:8000/ui/`).
+- Picking the other model in any chat UI, IDE, or coding agent automatically unloads the active core and boots the requested one in ~8–10s — keeping 100% of the Spark's 128 GB unified memory dedicated to the active model.
+
+```bash
+# 1. Install official mostlygeek/llama-swap binary (SHA-256 verified, installs to ~/.local/bin/llama-swap)
+./scripts/llama-swap-install.sh
+
+# 2. Generate config from your exported cores & start on :8000/v1 (automatically replaces standalone HyperFlare)
+./scripts/llama-swap-start.sh
+
+# 3. Verify BOTH models auto-swap seamlessly through :8000/v1:
+MODEL=nano    ./scripts/verify.sh
+MODEL=glimmer ./scripts/verify.sh
+
+# Stop llama-swap (and its active child HyperFlare process) anytime:
+./scripts/llama-swap-stop.sh
+```
+*(Configure `LLAMA_SWAP_PRELOAD=nano|glimmer|none` and `LLAMA_SWAP_TTL=<seconds>` in `.env`. Honors `API_KEY` automatically via `0600` systemd `EnvironmentFile` without writing secrets into `llama-swap.yaml`.)*
+
 **Lossless HyperFlare speed options (0% quality loss):**
 * **Faster one-time export:** `FLARE_AUTOTUNE_EFFORT=default` (default is `audit` for max GB10 tok/s).
 * **Tune speculative depth:** Nano `OPT1` defaults to `MTP_DRAFT_TOKENS=5` (`7` is fastest on code; export at `7` to test `3`/`5`/`7` at start without re-exporting). Glimmer defaults to `GLIMMER_FLARE_DRAFT_TOKENS=11` (up to `15`).
@@ -125,3 +146,4 @@ By default, both engines bind `0.0.0.0:8000` with no authentication for easy hom
 * **Muse Glimmer 1.5 NVFP4 abliterated checkpoint:** [`satellitedown`](https://huggingface.co/satellitedown/Muse-Glimmer-1.5-30B-NVFP4-Abliterated) (*Apache 2.0*).
 * **NVIDIA HyperFlare, recipes & FlashInfer `b12x`:** [`NVIDIA/hyperflare-inference`](https://github.com/NVIDIA/hyperflare-inference), [`local-inference-lab/hyperflare-recipes`](https://github.com/local-inference-lab/hyperflare-recipes), [`local-inference-lab/flashinfer`](https://github.com/local-inference-lab/flashinfer), and Flare community contributors (*Apache 2.0*). Single-Spark `OPT1`/`OPT2a`/`OPT3` tuning presets and reference speed benchmarks inspired by [`sxuff/mistral5-nano-single-spark`](https://github.com/sxuff/mistral5-nano-single-spark) (whose optimizations were subsequently merged upstream).
 * **vLLM Nightly & DGX Spark serving recipes:** [vLLM Project](https://github.com/vllm-project/vllm) and contributors (*Apache 2.0*).
+* **On-demand model swapping proxy:** [`mostlygeek/llama-swap`](https://github.com/mostlygeek/llama-swap) (*MIT License*).

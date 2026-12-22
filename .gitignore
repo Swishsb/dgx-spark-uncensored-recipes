@@ -3,6 +3,8 @@
 .env.*
 !.env.example
 .api_key
+.llama-swap.env
+llama-swap.yaml
 *.pem
 *.key
 trust.toml

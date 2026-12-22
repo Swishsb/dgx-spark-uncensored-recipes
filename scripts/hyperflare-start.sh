@@ -41,7 +41,11 @@ if ! systemctl --user show-environment >/dev/null 2>&1; then
   exit 1
 fi
 
-# Enforce mutual exclusion with vLLM container on shared 128 GB unified memory.
+# Enforce mutual exclusion with llama-swap and vLLM container on shared 128 GB unified memory.
+if [[ "${FORCE:-0}" != "1" ]] && systemctl --user is-active --quiet "${LLAMA_SWAP_SERVICE}.service" 2>/dev/null; then
+  echo "ERROR: llama-swap service '${LLAMA_SWAP_SERVICE}.service' is currently running. Stop it first with ./scripts/llama-swap-stop.sh (or set FORCE=1)." >&2
+  exit 1
+fi
 if [[ "${FORCE:-0}" != "1" ]] && command -v docker >/dev/null 2>&1; then
   for cname in "$CONTAINER_NAME" "nemochonk-nano-vllm" "spark-vllm-glimmer"; do
     if docker inspect -f '{{.State.Running}}' "$cname" 2>/dev/null | grep -qx "true"; then
