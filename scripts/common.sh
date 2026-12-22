@@ -138,12 +138,18 @@ FLARE_ROOT="$(_abs_path "${FLARE_ROOT:-$HOME/dgx-spark-flare}")"
 FLARE_SERVICE="${FLARE_SERVICE:-spark-hyperflare}"
 HYPERFLARE_REF="${HYPERFLARE_REF:-main}"
 RECIPES_REF="${RECIPES_REF:-main}"
+# Optional space/comma-separated upstream hyperflare-recipes PR numbers to merge locally (default: empty = pure main)
+RECIPES_PR_NUMBERS="${RECIPES_PR_NUMBERS:-}"
 FLARE_MODE="${FLARE_MODE:-OPT1}"
 FLARE_MEMORY_LIMIT="${FLARE_MEMORY_LIMIT:-110G}"
 FLARE_SCHEDULER_POLICY="${FLARE_SCHEDULER_POLICY:-balanced}"
-FLARE_AUTOTUNE_EFFORT="${FLARE_AUTOTUNE_EFFORT:-default}"
+FLARE_AUTOTUNE_EFFORT="${FLARE_AUTOTUNE_EFFORT:-audit}"
+FLARE_LOCK_GPU_CLOCKS="${FLARE_LOCK_GPU_CLOCKS:-0}"
 FLARE_MAX_CONCURRENCY="${FLARE_MAX_CONCURRENCY:-4}"
 FLARE_IMAGE_CONCURRENCY="${FLARE_IMAGE_CONCURRENCY:-2}"
-# Glimmer HyperFlare defaults (#588)
+# Lossless Nano export speedups (auto = enable when supported by installed hyperflare-recipes)
+FLARE_LM_HEAD_QUANT="${FLARE_LM_HEAD_QUANT:-auto}"
+FLARE_EXPERT_SCALE_COMPRESSION="${FLARE_EXPERT_SCALE_COMPRESSION:-auto}"
+# Glimmer HyperFlare defaults (#588; parallel DFlash-2 supports up to 15 drafts)
 GLIMMER_KV_DTYPE="${GLIMMER_KV_DTYPE:-fp8}"
-GLIMMER_FLARE_DRAFT_TOKENS="${GLIMMER_FLARE_DRAFT_TOKENS:-7}"
+GLIMMER_FLARE_DRAFT_TOKENS="${GLIMMER_FLARE_DRAFT_TOKENS:-11}"

@@ -74,20 +74,45 @@ if [[ ! -d "$FLARE_ROOT/recipes" ]]; then
 fi
 _checkout_ref "$FLARE_ROOT/recipes" "$RECIPES_REF"
 
+if [[ -n "$RECIPES_PR_NUMBERS" ]]; then
+  echo "=== Merging optional upstream hyperflare-recipes PR(s): ${RECIPES_PR_NUMBERS} ==="
+  (
+    cd "$FLARE_ROOT/recipes"
+    git checkout -B spark-local-prs HEAD
+    IFS=', ' read -r -a _pr_list <<< "$RECIPES_PR_NUMBERS"
+    for _pr in ${_pr_list[@]+"${_pr_list[@]}"}; do
+      [[ -z "$_pr" ]] && continue
+      if [[ ! "$_pr" =~ ^[0-9]+$ ]]; then
+        echo "ERROR: Invalid PR number '$_pr' in RECIPES_PR_NUMBERS (expected positive integers)." >&2
+        exit 1
+      fi
+      echo "  -> Fetching & merging PR #${_pr}..."
+      git fetch origin "pull/${_pr}/head:refs/remotes/origin/pr-${_pr}"
+      if ! git -c user.name="Spark Local" -c user.email="local@localhost" \
+          merge --no-edit --no-ff "refs/remotes/origin/pr-${_pr}"; then
+        git merge --abort >/dev/null 2>&1 || true
+        echo "ERROR: Failed to cleanly merge upstream hyperflare-recipes PR #${_pr}." >&2
+        echo "       (If PR #${_pr} was already merged upstream or conflicts with another PR, remove it from RECIPES_PR_NUMBERS.)" >&2
+        exit 1
+      fi
+    done
+  )
+fi
+
 (
   cd "$FLARE_ROOT/recipes"
   # Match upstream scripts/dev_env.py build env so flashinfer-python builds cleanly without pip isolation issues.
   export BUILD_NVEP=0
   export FLASHINFER_BUILD_NO_PIP=1
-  if [[ "$HYPERFLARE_REF" == "main" && "$RECIPES_REF" == "main" ]]; then
+  if [[ "$HYPERFLARE_REF" == "main" && "$RECIPES_REF" == "main" && -z "$RECIPES_PR_NUMBERS" ]]; then
     if [[ -x .venv/bin/python && -f scripts/dev_env.py ]]; then
       .venv/bin/python scripts/dev_env.py upgrade
     else
       uv sync --extra test
     fi
   else
-    # Honor pinned RECIPES_REF lockfile; when HYPERFLARE_REF is pinned, also link
-    # ignition + flare-heliopause from the pinned local hyperflare checkout.
+    # Honor pinned RECIPES_REF lockfile (or local PR merges); when HYPERFLARE_REF is pinned,
+    # also link ignition + flare-heliopause from the pinned local hyperflare checkout.
     uv sync --extra test
     if [[ "$HYPERFLARE_REF" != "main" && -x .venv/bin/python && -f scripts/dev_env.py ]]; then
       .venv/bin/python scripts/dev_env.py link --no-sync --flare "$FLARE_ROOT/hyperflare"

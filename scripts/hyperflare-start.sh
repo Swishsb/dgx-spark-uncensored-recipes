@@ -15,8 +15,9 @@ RECORD_KEY=""
 DEFAULT_K=""
 if [[ "$MODEL" == "nano" ]]; then
   case "$FLARE_MODE" in
-    OPT1|OPT2a) DEFAULT_K=3 ;;
-    OPT3)       DEFAULT_K=7 ;;
+    OPT1)  DEFAULT_K=5 ;;
+    OPT2a) DEFAULT_K=3 ;;
+    OPT3)  DEFAULT_K=7 ;;
     *)
       echo "ERROR: Unknown FLARE_MODE='$FLARE_MODE' (expected OPT1, OPT2a, or OPT3)." >&2
       exit 1

@@ -3,12 +3,12 @@
 # using official upstream local-inference-lab/hyperflare-recipes (main).
 #
 # For MODEL=nano (FLARE_MODE):
-#   OPT1  (default): 100% lossless target (native MXFP4/MXFP8/BF16, MTP k=3, NVFP4 draft head) -> 45-51 tok/s
+#   OPT1  (default): 100% lossless target (native MXFP4/MXFP8/BF16, MTP k=5 [3..7], NVFP4 draft head, auto BF12 lm_head)
 #   OPT2a          : 8-bit MXFP8 GDP + untouched BF16 lm_head, MTP k=3                         -> 52.5-54 tok/s
 #   OPT3           : 8-bit MXFP8 GDP + untouched BF16 lm_head, MTP k=7                         -> 54-62 tok/s (78 peak)
 #
 # For MODEL=glimmer (GLIMMER_KV_DTYPE=fp8|bf16):
-#   Official #588 muse_glimmer recipe: QAT ModelOpt NVFP4 + 50L Vision + 5-layer DFlash-2 (default 7 drafts)
+#   Official #588 muse_glimmer recipe: QAT ModelOpt NVFP4 + 50L Vision + 5-layer DFlash-2 (default 11 drafts, max 15)
 set -euo pipefail
 
 # shellcheck source=common.sh
@@ -30,6 +30,14 @@ if ! systemctl --user show-environment >/dev/null 2>&1; then
   exit 1
 fi
 
+case "$FLARE_AUTOTUNE_EFFORT" in
+  off|default|audit) ;;
+  *)
+    echo "ERROR: Unknown FLARE_AUTOTUNE_EFFORT='$FLARE_AUTOTUNE_EFFORT' (expected off, default, or audit)." >&2
+    exit 1
+    ;;
+esac
+
 mkdir -p "$FLARE_ROOT"
 
 EXPORT_ARGS=()
@@ -45,7 +53,7 @@ if [[ "$MODEL" == "nano" ]]; then
   case "$FLARE_MODE" in
     OPT1)
       GDP_QUANT="off"
-      DRAFT_TOKENS="${MTP_DRAFT_TOKENS:-3}"
+      DRAFT_TOKENS="${MTP_DRAFT_TOKENS:-5}"
       DRAFT_HEAD_QUANT="${DRAFT_HEAD_QUANT:-nvfp4}"
       ;;
     OPT2a)
@@ -63,6 +71,66 @@ if [[ "$MODEL" == "nano" ]]; then
       exit 1
       ;;
   esac
+
+  case "$FLARE_LM_HEAD_QUANT" in
+    auto|bf12|off) ;;
+    *)
+      echo "ERROR: Unknown FLARE_LM_HEAD_QUANT='$FLARE_LM_HEAD_QUANT' (expected auto, bf12, or off)." >&2
+      exit 1
+      ;;
+  esac
+
+  case "$FLARE_EXPERT_SCALE_COMPRESSION" in
+    auto|csf|native|off) ;;
+    *)
+      echo "ERROR: Unknown FLARE_EXPERT_SCALE_COMPRESSION='$FLARE_EXPERT_SCALE_COMPRESSION' (expected auto, csf, native, or off)." >&2
+      exit 1
+      ;;
+  esac
+
+  # Probe installed mistral5 recipe CLI flags for forward-compatible lossless speedups (#552, #638).
+  NANO_HELP=""
+  if [[ "$FLARE_LM_HEAD_QUANT" != "off" || "$FLARE_EXPERT_SCALE_COMPRESSION" != "off" ]]; then
+    NANO_HELP="$("$IGNITION_BIN" export nemochonk-nano --help 2>&1 || true)"
+  fi
+
+  LM_HEAD_FLAG=()
+  LM_HEAD_LABEL="bf16"
+  if [[ "$FLARE_LM_HEAD_QUANT" == "auto" ]]; then
+    if printf '%s\n' "$NANO_HELP" | grep -q -- "--lm-head-quantization"; then
+      LM_HEAD_FLAG=(--lm-head-quantization bf12)
+      LM_HEAD_LABEL="bf12 (bit-exact lossless)"
+    else
+      echo "[INFO] --lm-head-quantization bf12 (PR #552) not yet in installed hyperflare-recipes; using BF16 lm_head."
+      echo "       (Auto-enables once #552 merges upstream, or build now with: RECIPES_PR_NUMBERS=\"552\" ./scripts/hyperflare-build.sh)"
+    fi
+  elif [[ "$FLARE_LM_HEAD_QUANT" == "bf12" ]]; then
+    if printf '%s\n' "$NANO_HELP" | grep -q -- "--lm-head-quantization"; then
+      LM_HEAD_FLAG=(--lm-head-quantization bf12)
+      LM_HEAD_LABEL="bf12 (bit-exact lossless)"
+    else
+      echo "ERROR: FLARE_LM_HEAD_QUANT=bf12 requested, but installed hyperflare-recipes does not support --lm-head-quantization yet." >&2
+      echo "Rebuild once PR #552 merges upstream, or run: RECIPES_PR_NUMBERS=\"552\" ./scripts/hyperflare-build.sh" >&2
+      exit 1
+    fi
+  fi
+
+  SCALE_COMP_FLAG=()
+  SCALE_COMP_LABEL="native"
+  if [[ "$FLARE_EXPERT_SCALE_COMPRESSION" == "auto" ]]; then
+    if printf '%s\n' "$NANO_HELP" | grep -q -- "--expert-scale-compression"; then
+      SCALE_COMP_FLAG=(--expert-scale-compression csf)
+      SCALE_COMP_LABEL="csf (lossless)"
+    fi
+  elif [[ "$FLARE_EXPERT_SCALE_COMPRESSION" == "csf" || "$FLARE_EXPERT_SCALE_COMPRESSION" == "native" ]]; then
+    if printf '%s\n' "$NANO_HELP" | grep -q -- "--expert-scale-compression"; then
+      SCALE_COMP_FLAG=(--expert-scale-compression "$FLARE_EXPERT_SCALE_COMPRESSION")
+      SCALE_COMP_LABEL="$FLARE_EXPERT_SCALE_COMPRESSION"
+    else
+      echo "ERROR: FLARE_EXPERT_SCALE_COMPRESSION=$FLARE_EXPERT_SCALE_COMPRESSION requested, but installed hyperflare-recipes does not support --expert-scale-compression yet." >&2
+      exit 1
+    fi
+  fi
 
   # Clean symlinked staging dir so MODEL_DIR is never mutated and metadata stays excluded.
   STAGE_DIR="$FLARE_ROOT/model-stage-nano"
@@ -98,10 +166,16 @@ if [[ "$MODEL" == "nano" ]]; then
   if [[ -n "$DRAFT_HEAD_QUANT" && "$DRAFT_HEAD_QUANT" != "none" ]]; then
     EXPORT_ARGS+=(--draft-head-quantization "$DRAFT_HEAD_QUANT")
   fi
+  if (( ${#LM_HEAD_FLAG[@]} > 0 )); then
+    EXPORT_ARGS+=("${LM_HEAD_FLAG[@]}")
+  fi
+  if (( ${#SCALE_COMP_FLAG[@]} > 0 )); then
+    EXPORT_ARGS+=("${SCALE_COMP_FLAG[@]}")
+  fi
 
   RECORD_KEY="nano-${FLARE_MODE}"
   RECORDED_DRAFT_TOKENS="$DRAFT_TOKENS"
-  echo "=== Exporting HyperFlare core (MODEL=nano, FLARE_MODE=$FLARE_MODE, GDP=$GDP_QUANT, MTP k=$DRAFT_TOKENS, draft_head=$DRAFT_HEAD_QUANT) ==="
+  echo "=== Exporting HyperFlare core (MODEL=nano, FLARE_MODE=$FLARE_MODE, GDP=$GDP_QUANT, lm_head=$LM_HEAD_LABEL, scales=$SCALE_COMP_LABEL, MTP k=$DRAFT_TOKENS, draft_head=$DRAFT_HEAD_QUANT, autotune=$FLARE_AUTOTUNE_EFFORT) ==="
 
 elif [[ "$MODEL" == "glimmer" ]]; then
   if [[ ! -f "$GLIMMER_MODEL_DIR/config.json" || ! -f "$GLIMMER_MODEL_DIR/model.safetensors.index.json" ]]; then
@@ -151,7 +225,11 @@ elif [[ "$MODEL" == "glimmer" ]]; then
 
   RECORD_KEY="glimmer-${GLIMMER_KV_DTYPE}"
   RECORDED_DRAFT_TOKENS="$DRAFT_TOKENS"
-  echo "=== Exporting HyperFlare core (MODEL=glimmer, KV=$GLIMMER_KV_DTYPE, DFlash-2 drafts=$DRAFT_TOKENS, Vision=50L) ==="
+  echo "=== Exporting HyperFlare core (MODEL=glimmer, KV=$GLIMMER_KV_DTYPE, DFlash-2 drafts=$DRAFT_TOKENS, Vision=50L, autotune=$FLARE_AUTOTUNE_EFFORT) ==="
+fi
+
+if [[ "$FLARE_LOCK_GPU_CLOCKS" == "1" ]]; then
+  EXPORT_ARGS+=(--lock-gpu-clocks)
 fi
 
 ENV_ARGS=(

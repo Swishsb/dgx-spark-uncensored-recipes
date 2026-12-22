@@ -4,8 +4,8 @@ Clean, high-quality serving setup for **two uncensored multimodal flagship model
 
 | Model (`MODEL=`) | Checkpoint | Size | Highlights | Model ID |
 | :--- | :--- | :---: | :--- | :--- |
-| **`nano`** *(default)* | [`OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored`](https://huggingface.co/OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored) | ~63.3 GB | **100% lossless** native MXFP4/MXFP8/BF16, 95B/6.7B active MoE, 30L Pixtral Vision, 1M ctx, 3-tok MTP | `nemochonk-nano` |
-| **`glimmer`** | [`satellitedown/Muse-Glimmer-1.5-30B-NVFP4-Abliterated`](https://huggingface.co/satellitedown/Muse-Glimmer-1.5-30B-NVFP4-Abliterated) + [`meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant) | ~19.3 GB total | Official **QAT** ModelOpt NVFP4 (4/5 shards byte-identical to Meta; `0/50` JBB refusals, `0.00144` OOD KL), 50L Vision, 5-layer **DFlash-2** | `muse-glimmer-1.5` |
+| **`nano`** *(default)* | [`OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored`](https://huggingface.co/OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored) | ~63.3 GB | **100% lossless** native MXFP4/MXFP8/BF16, 95B/6.7B active MoE, 30L Pixtral Vision, 1M ctx, 5-tok MTP (`3..7`) | `nemochonk-nano` |
+| **`glimmer`** | [`satellitedown/Muse-Glimmer-1.5-30B-NVFP4-Abliterated`](https://huggingface.co/satellitedown/Muse-Glimmer-1.5-30B-NVFP4-Abliterated) + [`meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant) | ~19.3 GB total | Official **QAT** ModelOpt NVFP4 (4/5 shards byte-identical to Meta; `0/50` JBB refusals, `0.00144` OOD KL), 50L Vision, 5-layer **DFlash-2** (`11..15` drafts) | `muse-glimmer-1.5` |
 
 > **Using a coding agent to set this up?** Point your agent directly at [`AGENTS.md`](AGENTS.md) — it has a complete, step-by-step runbook to install, export, start, verify, and switch between both models on either **NVIDIA HyperFlare** or **vLLM Nightly**.
 
@@ -13,7 +13,7 @@ Clean, high-quality serving setup for **two uncensored multimodal flagship model
 
 | Engine | Best For | Nano (`MODEL=nano`) | Glimmer 1.5 (`MODEL=glimmer`) | Setup |
 | :--- | :--- | :--- | :--- | :--- |
-| **NVIDIA HyperFlare** *(official upstream `main`, pure Rust + FlashInfer `b12x`)* | **Fastest single-user speed**, ~19s cold boot, unified prefix cache | **45–51 tok/s** (`OPT1`, 100% lossless) or **52.5–62 tok/s** (`OPT2a`/`OPT3`, MXFP8 GDP), 30L Vision + **1M** ctx | Native QAT NVFP4 + **50L Vision** + **DFlash-2** (`#588`, 262K–1M ctx) | One-time ~25 min Rust + `uv sync` build (shared for both models) |
+| **NVIDIA HyperFlare** *(official upstream `main`, pure Rust + FlashInfer `b12x`)* | **Fastest single-user speed**, ~19s cold boot, unified prefix cache | **~50–58 tok/s** (`OPT1`, 100% lossless, MTP `k=5`, `audit` autotune, auto bit-exact BF12 `lm_head` once `#552` lands) or **52.5–62 tok/s** (`OPT2a`/`OPT3`, MXFP8 GDP), 30L Vision + **1M** ctx | Native QAT NVFP4 + **50L Vision** + **11-tok DFlash-2** (`#588`, up to 15 drafts, 262K–1M ctx) | One-time ~25 min Rust + `uv sync` build (shared for both models) |
 | **Official vLLM Nightly** (`vllm/vllm-openai:nightly`) | **Fastest 5-min Docker setup**, multi-user throughput, video input | **~29–35 tok/s** single (**~310** multi), 100% lossless, 30L Vision + **262K** verified ctx | Official DGX Spark recipe (`#75696`), **50L Vision + Video** + **15-tok DFlash-2** + up to **1M** ctx (`auto`) | ~5 min (1-command Docker pull) |
 
 ## Requirements
@@ -49,11 +49,11 @@ Build HyperFlare **once** (shared by both models):
 
 Export whichever model(s) you want:
 ```bash
-MODEL=nano    ./scripts/hyperflare-export.sh   # default FLARE_MODE=OPT1 (100% lossless)
-MODEL=glimmer ./scripts/hyperflare-export.sh   # QAT NVFP4 + 50L Vision + DFlash-2
+MODEL=nano    ./scripts/hyperflare-export.sh   # default FLARE_MODE=OPT1 (100% lossless, MTP k=5, audit autotune, auto BF12 lm_head)
+MODEL=glimmer ./scripts/hyperflare-export.sh   # QAT NVFP4 + 50L Vision + 11-tok DFlash-2 (up to 15)
 ```
 
-Start, verify, or switch between models anytime (1 command — automatically stops the previous HyperFlare service):
+Start, verify, or switch between models anytime (1 command — automatically stops the previous HyperFlare service and guards against stray GPU processes):
 ```bash
 # Serve & verify Mistral 5 Nano ('nemochonk-nano' on :8000/v1):
 MODEL=nano    ./scripts/hyperflare-start.sh && MODEL=nano    ./scripts/verify.sh
@@ -65,7 +65,11 @@ MODEL=glimmer ./scripts/hyperflare-start.sh && MODEL=glimmer ./scripts/verify.sh
 ./scripts/hyperflare-stop.sh
 ```
 
-*(Want **52.5–62 tok/s** on Nano with 8-bit MXFP8 GDP + untouched BF16 `lm_head`? Export and start with `MODEL=nano FLARE_MODE=OPT2a` or `OPT3`.)*
+**Lossless HyperFlare speed options (0% quality loss):**
+* **Faster one-time export:** `FLARE_AUTOTUNE_EFFORT=default` (default is `audit` for max GB10 tok/s).
+* **Tune speculative depth:** Nano `OPT1` defaults to `MTP_DRAFT_TOKENS=5` (`7` is fastest on code; export at `7` to test `3`/`5`/`7` at start without re-exporting). Glimmer defaults to `GLIMMER_FLARE_DRAFT_TOKENS=11` (up to `15`).
+* **Bit-exact lossless BF12 `lm_head` (`#552`, `-25%` `lm_head` bandwidth, `+11.9%` C=1 decode):** `FLARE_LM_HEAD_QUANT=auto` enables `--lm-head-quantization bf12` automatically once PR `#552` merges into upstream `main` — or early-adopt today with `RECIPES_PR_NUMBERS="552 543" ./scripts/hyperflare-build.sh` (or `"552 543 631 630"` to also include Blackwell PDL `#631` and conv rollback overlap `#630`) followed by re-exporting Nano.
+* **Optional non-lossless Nano modes** (`--gdp-quantization mxfp8`, untouched BF16 `lm_head`): `MODEL=nano FLARE_MODE=OPT2a` (MTP `k=3`) or `OPT3` (MTP `k=7`).
 
 ---
 

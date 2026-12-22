@@ -4,11 +4,11 @@ This repository sets up **two uncensored multimodal models** on a **single 128 G
 
 | `MODEL=` | Checkpoint | Disk | Served Model ID | Speculation |
 | :--- | :--- | :---: | :--- | :--- |
-| **`nano`** *(default)* | `OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored` *(100% lossless native MXFP4/MXFP8/BF16)* | ~63.3 GB | `nemochonk-nano` | 3-tok MTP (up to 7 in HyperFlare `OPT3`) |
-| **`glimmer`** | `satellitedown/Muse-Glimmer-1.5-30B-NVFP4-Abliterated` *(QAT ModelOpt NVFP4, 0/50 JBB refusals)* + `meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant` | ~19.3 GB | `muse-glimmer-1.5` | 5-layer DFlash-2 (7 drafts HyperFlare, 15 drafts vLLM) |
+| **`nano`** *(default)* | `OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored` *(100% lossless native MXFP4/MXFP8/BF16)* | ~63.3 GB | `nemochonk-nano` | 5-tok MTP default in HyperFlare (`3..7`), 3-tok in vLLM |
+| **`glimmer`** | `satellitedown/Muse-Glimmer-1.5-30B-NVFP4-Abliterated` *(QAT ModelOpt NVFP4, 0/50 JBB refusals)* + `meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant` | ~19.3 GB | `muse-glimmer-1.5` | 5-layer DFlash-2 (11 drafts default / 15 max HyperFlare, 15 drafts vLLM) |
 
 **Two supported engines (never run both at the same time on one Spark):**
-1. **NVIDIA HyperFlare (recommended default for fastest single-user speed):** Official upstream `NVIDIA/hyperflare-inference` (`main`) + `local-inference-lab/hyperflare-recipes` (`main`), pure-Rust server, ~19s cold boot. One build serves **both** models (`nano` `OPT1` = 45–51 tok/s 100% lossless; `glimmer` = native QAT NVFP4 + 50L Vision + DFlash-2).
+1. **NVIDIA HyperFlare (recommended default for fastest single-user speed):** Official upstream `NVIDIA/hyperflare-inference` (`main`) + `local-inference-lab/hyperflare-recipes` (`main`), pure-Rust server, ~19s cold boot. One build serves **both** models (`nano` `OPT1` = 100% lossless with MTP `k=5`, `audit` autotuning, and auto bit-exact BF12 `lm_head` when supported; `glimmer` = native QAT NVFP4 + 50L Vision + 11-tok DFlash-2).
 2. **Official vLLM Nightly (`vllm/vllm-openai:nightly`):** Zero manual compilation (~5 min Docker pull). Serves **both** models (`nano` = ~29–35 tok/s lossless / 262K verified ctx; `glimmer` = 50L Vision + Video + 15-tok DFlash-2 + up to 1M ctx).
 
 **Default choice:** Ask the user which model(s) (`nano`, `glimmer`, or `both`) and engine (**HyperFlare** vs **vLLM Nightly**) they want if unspecified. Default to **NVIDIA HyperFlare** (falling back to **vLLM Nightly** if Rust/CUDA 13.2 build tools are unavailable or the user prefers quick Docker setup).
@@ -54,8 +54,8 @@ Requires CUDA 13.2 (`nvcc`), Rust (`cargo >= 1.88`), `uv`, native build headers 
 ./scripts/hyperflare-build.sh
 
 # 2. Export the native core(s) you want:
-MODEL=nano    ./scripts/hyperflare-export.sh   # default FLARE_MODE=OPT1 = 100% lossless target
-MODEL=glimmer ./scripts/hyperflare-export.sh   # official #588 muse_glimmer QAT NVFP4 + 50L Vision + DFlash-2
+MODEL=nano    ./scripts/hyperflare-export.sh   # default FLARE_MODE=OPT1 = 100% lossless (MTP k=5, audit autotune, auto BF12 lm_head)
+MODEL=glimmer ./scripts/hyperflare-export.sh   # official #588 muse_glimmer QAT NVFP4 + 50L Vision + 11-tok DFlash-2
 
 # 3. Start (or switch between) models on port 8000:
 MODEL=nano    ./scripts/hyperflare-start.sh    # serves 'nemochonk-nano'
@@ -63,11 +63,15 @@ MODEL=nano    ./scripts/hyperflare-start.sh    # serves 'nemochonk-nano'
 MODEL=glimmer ./scripts/hyperflare-start.sh    # serves 'muse-glimmer-1.5'
 ```
 * To stop HyperFlare: `./scripts/hyperflare-stop.sh`
-* Optional faster Nano modes (`--gdp-quantization mxfp8`, BF16 `lm_head` untouched): `MODEL=nano FLARE_MODE=OPT2a` (MTP `k=3`, 52.5–54 tok/s) or `FLARE_MODE=OPT3` (MTP `k=7`, 54–62 tok/s / 78 peak).
+* **Lossless speed tuning (0% quality loss):**
+  * Default `FLARE_AUTOTUNE_EFFORT=audit` maximizes decode tok/s (set `FLARE_AUTOTUNE_EFFORT=default` if you want a faster one-time export).
+  * Nano `OPT1` defaults to `MTP_DRAFT_TOKENS=5` (override `3..7`; `7` is fastest on code). Glimmer defaults to `GLIMMER_FLARE_DRAFT_TOKENS=11` (up to `15`).
+  * `FLARE_LM_HEAD_QUANT=auto` automatically passes bit-exact lossless `--lm-head-quantization bf12` once upstream PR `#552` merges (or opt in early via `RECIPES_PR_NUMBERS="552 543" ./scripts/hyperflare-build.sh`, or `"552 543 631 630"` to also include Blackwell PDL `#631` + conv rollback overlap `#630`).
+* Optional faster non-lossless Nano modes (`--gdp-quantization mxfp8`, BF16 `lm_head` untouched): `MODEL=nano FLARE_MODE=OPT2a` (MTP `k=3`, 52.5–54 tok/s) or `FLARE_MODE=OPT3` (MTP `k=7`, 54–62 tok/s / 78 peak).
 * Optional Glimmer BF16 KV cache (instead of default `fp8`): `MODEL=glimmer GLIMMER_KV_DTYPE=bf16`.
 
 ## Step 3B: Start Official vLLM Nightly (Fastest 5-Min Docker Alternative)
-Requires Docker + NVIDIA Container Toolkit (`--gpus all`).
+Requires Docker + NVIDIA CDI (`nvidia.com/gpu=all`, auto-detected) or NVIDIA Container Toolkit (`--gpus all`). Override via `DOCKER_GPU_MODE=auto|cdi|gpus`.
 
 ```bash
 MODEL=nano    ./scripts/start.sh               # serves 'nemochonk-nano' on :8000/v1
