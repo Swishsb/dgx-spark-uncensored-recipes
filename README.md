@@ -13,7 +13,7 @@ Clean, high-quality serving setup for **two uncensored multimodal flagship model
 
 | Engine | Best For | Nano (`MODEL=nano`) | Glimmer 1.5 (`MODEL=glimmer`) | Setup |
 | :--- | :--- | :--- | :--- | :--- |
-| **NVIDIA HyperFlare** *(official upstream `main`, pure Rust + FlashInfer `b12x`)* | **Fastest single-user speed**, 8–12s cold boot, unified prefix cache | **54–58 tok/s** (`main`, `OPT1`) → **59–61 tok/s** (`OPT1` + lossless `#552`/`#543`/`#631`/`#630`, `MTP k=5`, `audit` — **100% lossless**, 30L Vision, 1M ctx, 10–12s boot) | **74–83 tok/s** (native QAT NVFP4 + **50L Vision** + **11-tok DFlash-2** + `audit`, 8s boot, 34 GiB UMA) | One-time ~25 min Rust + `uv sync` build (shared for both models) |
+| **NVIDIA HyperFlare** *(official upstream `main`, pure Rust + FlashInfer `b12x`)* | **Fastest single-user speed**, 8–12s cold boot, unified prefix cache | **59–61+ tok/s** (`OPT1`, **100% lossless**, native BF12 `lm_head` `#552`, `MTP k=5`, `audit`, 30L Vision, **1M** ctx, 10–12s boot) | **74–98 tok/s** (native QAT NVFP4 + **50L Vision** + **11-tok DFlash-2** + `audit` + **1M** ctx `#654`, 8s boot) | One-time ~25 min Rust + `uv sync` build (shared for both models) |
 | **Official vLLM Nightly** (`vllm/vllm-openai:nightly`) | **Fastest 5-min Docker setup**, multi-user throughput, video input | **~29–35 tok/s** single (**~310** multi), 100% lossless, 30L Vision + **262K** verified ctx | Official DGX Spark recipe (`#75696`), **50L Vision + Video** + **15-tok DFlash-2** + up to **1M** ctx (`auto`) | ~5 min (1-command Docker pull) |
 
 ## Requirements
@@ -89,7 +89,8 @@ MODEL=glimmer ./scripts/verify.sh
 **Lossless HyperFlare speed options (0% quality loss):**
 * **Faster one-time export:** `FLARE_AUTOTUNE_EFFORT=default` (default is `audit` for max GB10 tok/s).
 * **Tune speculative depth:** Nano `OPT1` defaults to `MTP_DRAFT_TOKENS=5` (`7` is fastest on code; export at `7` to test `3`/`5`/`7` at start without re-exporting). Glimmer defaults to `GLIMMER_FLARE_DRAFT_TOKENS=11` (up to `15`).
-* **Bit-exact lossless BF12 `lm_head` (`#552`, `-25%` `lm_head` bandwidth, `+11.9%` C=1 decode):** `FLARE_LM_HEAD_QUANT=auto` enables `--lm-head-quantization bf12` automatically once PR `#552` merges into upstream `main` — or early-adopt today with `RECIPES_PR_NUMBERS="552 543" ./scripts/hyperflare-build.sh` (or `"552 543 631 630"` to also include Blackwell PDL `#631` and conv rollback overlap `#630`, verified at **59.1–61.3 tok/s** end-to-end on a 128 GB DGX Spark with 0% quality loss) followed by re-exporting Nano.
+* **Bit-exact lossless BF12 `lm_head` (`#552`, merged in `main`) & 1M Glimmer context (`#654`, merged in `main`):** `FLARE_LM_HEAD_QUANT=auto` automatically enables `--lm-head-quantization bf12` (`-25%` `lm_head` bandwidth, 0-bit loss) on pure upstream `main`, and Glimmer defaults to full **1M** (`1,048,576`) context out of the box.
+* **Extra open 0%-lossless Nano PRs (optional):** To also stack Blackwell PDL (`#631`), zero-copy `[K;V]` MTP absorb (`#543`), and conv rollback overlap (`#630`) on top of `main`, build with `RECIPES_PR_NUMBERS="543 631 630" ./scripts/hyperflare-build.sh` and re-export Nano (verified at **59.1–61.3 tok/s** end-to-end on a 128 GB DGX Spark with 0% quality loss).
 * **Optional non-lossless Nano modes** (`--gdp-quantization mxfp8`, untouched BF16 `lm_head`): `MODEL=nano FLARE_MODE=OPT2a` (MTP `k=3`) or `OPT3` (MTP `k=7`).
 
 ---

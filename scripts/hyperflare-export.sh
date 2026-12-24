@@ -101,16 +101,16 @@ if [[ "$MODEL" == "nano" ]]; then
       LM_HEAD_FLAG=(--lm-head-quantization bf12)
       LM_HEAD_LABEL="bf12 (bit-exact lossless)"
     else
-      echo "[INFO] --lm-head-quantization bf12 (PR #552) not yet in installed hyperflare-recipes; using BF16 lm_head."
-      echo "       (Auto-enables once #552 merges upstream, or build now with: RECIPES_PR_NUMBERS=\"552\" ./scripts/hyperflare-build.sh)"
+      echo "[INFO] --lm-head-quantization bf12 not present in installed hyperflare-recipes; using BF16 lm_head."
+      echo "       (Rebuild with ./scripts/hyperflare-build.sh to pick up merged PR #552 from upstream main.)"
     fi
   elif [[ "$FLARE_LM_HEAD_QUANT" == "bf12" ]]; then
     if printf '%s\n' "$NANO_HELP" | grep -q -- "--lm-head-quantization"; then
       LM_HEAD_FLAG=(--lm-head-quantization bf12)
       LM_HEAD_LABEL="bf12 (bit-exact lossless)"
     else
-      echo "ERROR: FLARE_LM_HEAD_QUANT=bf12 requested, but installed hyperflare-recipes does not support --lm-head-quantization yet." >&2
-      echo "Rebuild once PR #552 merges upstream, or run: RECIPES_PR_NUMBERS=\"552\" ./scripts/hyperflare-build.sh" >&2
+      echo "ERROR: FLARE_LM_HEAD_QUANT=bf12 requested, but installed hyperflare-recipes does not support --lm-head-quantization." >&2
+      echo "Update to latest upstream main with: ./scripts/hyperflare-build.sh" >&2
       exit 1
     fi
   fi

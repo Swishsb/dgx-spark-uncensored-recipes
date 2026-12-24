@@ -104,14 +104,14 @@ fi
   # Match upstream scripts/dev_env.py build env so flashinfer-python builds cleanly without pip isolation issues.
   export BUILD_NVEP=0
   export FLASHINFER_BUILD_NO_PIP=1
-  if [[ "$HYPERFLARE_REF" == "main" && "$RECIPES_REF" == "main" && -z "$RECIPES_PR_NUMBERS" ]]; then
+  if [[ "$HYPERFLARE_REF" == "main" && "$RECIPES_REF" == "main" ]]; then
     if [[ -x .venv/bin/python && -f scripts/dev_env.py ]]; then
       .venv/bin/python scripts/dev_env.py upgrade
     else
       uv sync --extra test
     fi
   else
-    # Honor pinned RECIPES_REF lockfile (or local PR merges); when HYPERFLARE_REF is pinned,
+    # Honor pinned RECIPES_REF lockfile; when HYPERFLARE_REF is pinned,
     # also link ignition + flare-heliopause from the pinned local hyperflare checkout.
     uv sync --extra test
     if [[ "$HYPERFLARE_REF" != "main" && -x .venv/bin/python && -f scripts/dev_env.py ]]; then
