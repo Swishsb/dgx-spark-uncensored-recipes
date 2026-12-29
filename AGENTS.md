@@ -66,7 +66,9 @@ MODEL=glimmer ./scripts/hyperflare-start.sh    # serves 'muse-glimmer-1.5'
 * **Lossless speed tuning (0% quality loss):**
   * Default `FLARE_AUTOTUNE_EFFORT=audit` maximizes decode tok/s (set `FLARE_AUTOTUNE_EFFORT=default` if you want a faster one-time export).
   * Nano `OPT1` defaults to `MTP_DRAFT_TOKENS=5` (override `3..7`; `7` is fastest on code). Glimmer defaults to `GLIMMER_FLARE_DRAFT_TOKENS=11` (up to `15`).
-  * `FLARE_LM_HEAD_QUANT=auto` automatically enables bit-exact lossless `--lm-head-quantization bf12` (merged in upstream `main` via `#552`). To also stack open 0%-lossless Nano PRs (`#543` MTP `[K;V]` absorb + `#631` Blackwell PDL + `#630` conv rollback overlap), build with `RECIPES_PR_NUMBERS="543 631 630" ./scripts/hyperflare-build.sh`.
+  * `FLARE_LM_HEAD_QUANT=auto` automatically enables bit-exact lossless `--lm-head-quantization bf12` (merged in upstream `main` via `#552`). Zero-copy MTP `[K;V]` absorb (`#543`) and Blackwell PDL / gated-norm MXFP8 / single-pass routed norm (`#631`) are also merged in `main`. After updating recipes, re-export / re-prepare the Mistral 5 core to pick up `#631`. `#631` measurements were on SM120 (RTX PRO 6000).
+  * To also stack the remaining open 0%-lossless Nano PR (`#630` conv rollback overlap), build with `RECIPES_PR_NUMBERS="630" ./scripts/hyperflare-build.sh`. Existing `.env` files that still list `"543 631 630"` keep working: already-merged PRs are skipped as a no-op.
+* Optional flags (left unset by default): Glimmer `--draft-head-quantization nvfp4` (`#805`) and `--draft-body-quantization nvfp4` (`#807`) change only the draft model, so output stays lossless. Nano `--dense-quantization mxfp8` (`#812`) is **LOSSY** (quality tradeoff). Default exports leave these unset.
 * Optional faster non-lossless Nano modes (`--gdp-quantization mxfp8`, BF16 `lm_head` untouched): `MODEL=nano FLARE_MODE=OPT2a` (MTP `k=3`, 52.5–54 tok/s) or `FLARE_MODE=OPT3` (MTP `k=7`, 54–62 tok/s / 78 peak).
 * Optional Glimmer BF16 KV cache (instead of default `fp8`): `MODEL=glimmer GLIMMER_KV_DTYPE=bf16`.
 

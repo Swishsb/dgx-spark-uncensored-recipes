@@ -138,7 +138,8 @@ FLARE_ROOT="$(_abs_path "${FLARE_ROOT:-$HOME/dgx-spark-flare}")"
 FLARE_SERVICE="${FLARE_SERVICE:-spark-hyperflare}"
 HYPERFLARE_REF="${HYPERFLARE_REF:-main}"
 RECIPES_REF="${RECIPES_REF:-main}"
-# Optional space/comma-separated upstream hyperflare-recipes PR numbers to merge locally (default: empty = pure main)
+# Optional space/comma-separated upstream hyperflare-recipes PR numbers to merge locally (default: empty = pure main).
+# Already-merged PRs are skipped as a no-op so older lists such as "543 631 630" keep working.
 RECIPES_PR_NUMBERS="${RECIPES_PR_NUMBERS:-}"
 FLARE_MODE="${FLARE_MODE:-OPT1}"
 FLARE_MEMORY_LIMIT="${FLARE_MEMORY_LIMIT:-110G}"
