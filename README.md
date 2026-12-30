@@ -89,8 +89,9 @@ MODEL=glimmer ./scripts/verify.sh
 **Lossless HyperFlare speed options (0% quality loss):**
 * **Faster one-time export:** `FLARE_AUTOTUNE_EFFORT=default` (default is `audit` for max GB10 tok/s).
 * **Tune speculative depth:** Nano `OPT1` defaults to `MTP_DRAFT_TOKENS=5` (`7` is fastest on code; export at `7` to test `3`/`5`/`7` at start without re-exporting). Glimmer defaults to `GLIMMER_FLARE_DRAFT_TOKENS=11` (up to `15`).
-* **Bit-exact lossless BF12 `lm_head` (`#552`, merged in `main`) & 1M Glimmer context (`#654`, merged in `main`):** `FLARE_LM_HEAD_QUANT=auto` automatically enables `--lm-head-quantization bf12` (`-25%` `lm_head` bandwidth, 0-bit loss) on pure upstream `main`, and Glimmer defaults to full **1M** (`1,048,576`) context out of the box.
-* **Extra open 0%-lossless Nano PRs (optional):** To also stack Blackwell PDL (`#631`), zero-copy `[K;V]` MTP absorb (`#543`), and conv rollback overlap (`#630`) on top of `main`, build with `RECIPES_PR_NUMBERS="543 631 630" ./scripts/hyperflare-build.sh` and re-export Nano (verified at **59.1–61.3 tok/s** end-to-end on a 128 GB DGX Spark with 0% quality loss).
+* **Bit-exact lossless BF12 `lm_head` (`#552`), 1M Glimmer context (`#654`), zero-copy `[K;V]` MTP absorb (`#543`), and Blackwell PDL / gated-norm MXFP8 / single-pass routed norm (`#631`) are merged in `main`:** `FLARE_LM_HEAD_QUANT=auto` automatically enables `--lm-head-quantization bf12` (`-25%` `lm_head` bandwidth, 0-bit loss) on pure upstream `main`, and Glimmer defaults to full **1M** (`1,048,576`) context out of the box. After updating recipes, **re-export / re-prepare the Mistral 5 core** to pick up `#631`. `#631` kernel measurements were on SM120 (RTX PRO 6000).
+* **Extra open 0%-lossless Nano PR (optional):** To also stack conv rollback overlap (`#630`) on top of `main`, build with `RECIPES_PR_NUMBERS="630" ./scripts/hyperflare-build.sh` and re-export Nano. Existing `.env` files that still list `RECIPES_PR_NUMBERS="543 631 630"` keep working: already-merged PRs are skipped as a no-op.
+* **Optional flags (left unset by default):** Muse Glimmer `--draft-head-quantization nvfp4` (`#805`) and `--draft-body-quantization nvfp4` (`#807`, DFlash-2 BF16 assistant online MSE-NVFP4) change only the draft model, so verified output stays lossless. Mistral 5 `--dense-quantization mxfp8` (`#812`) quantizes BF16 dense projections and is **LOSSY** (quality tradeoff). Default exports leave all three flags unset.
 * **Optional non-lossless Nano modes** (`--gdp-quantization mxfp8`, untouched BF16 `lm_head`): `MODEL=nano FLARE_MODE=OPT2a` (MTP `k=3`) or `OPT3` (MTP `k=7`).
 
 ---
@@ -123,7 +124,8 @@ Both engines expose the same OpenAI-compatible API at `http://<spark-ip>:8000/v1
 ## Updating to Latest Upstream Engines (Keeps Downloaded Weights)
 Both HyperFlare and vLLM push frequent SM121 / GB10 fixes. To update without re-downloading model weights:
 ```bash
-# Update NVIDIA HyperFlare + hyperflare-recipes + FlashInfer main (re-export if core/kernel format changed):
+# Update NVIDIA HyperFlare + hyperflare-recipes + FlashInfer main.
+# Re-export / re-prepare the Mistral 5 core after updating so it picks up #631:
 ./scripts/hyperflare-build.sh
 MODEL=nano    ./scripts/hyperflare-export.sh   # and/or MODEL=glimmer ./scripts/hyperflare-export.sh
 

@@ -79,6 +79,96 @@ if [[ -n "$RECIPES_PR_NUMBERS" ]]; then
   (
     cd "$FLARE_ROOT/recipes"
     git checkout -B spark-local-prs HEAD
+
+    # Combined patch-id of PR head vs its merge-base with current HEAD.
+    _pr_combined_patch_id() {
+      local pr_ref="$1" mb
+      mb="$(git merge-base HEAD "$pr_ref")"
+      git diff "$mb" "$pr_ref" | git patch-id --stable | awk '{print $1}'
+    }
+
+    _FIRST_PARENT_PATCH_IDS=""
+    _first_parent_patch_ids() {
+      if [[ -z "$_FIRST_PARENT_PATCH_IDS" ]]; then
+        _FIRST_PARENT_PATCH_IDS="$(git log -p --first-parent --pretty=format:'COMMIT %H' | git patch-id --stable || true)"
+      fi
+      printf '%s\n' "$_FIRST_PARENT_PATCH_IDS"
+    }
+
+    # True when this PR's changes are already in the current recipes tree.
+    # Covers merge-commit landings (PR head is an ancestor) and squash landings
+    # (PR head is not an ancestor, but the combined diff matches a landed commit).
+    # Pass thorough=1 to scan first-parent patch-ids when cheaper checks miss.
+    _recipes_pr_already_present() {
+      local pr="$1"
+      local thorough="${2:-0}"
+      local pr_ref="refs/remotes/origin/pr-${pr}"
+      local cherry="" commit="" want="" pid="" json="" merge_sha="" merged="" parsed=""
+
+      if git merge-base --is-ancestor "$pr_ref" HEAD; then
+        return 0
+      fi
+
+      cherry="$(git cherry HEAD "$pr_ref" 2>/dev/null || true)"
+      if [[ -n "$cherry" ]] && ! printf '%s\n' "$cherry" | grep -q '^+'; then
+        return 0
+      fi
+
+      if command -v curl >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
+        json="$(curl -fsSL --max-time 10 -H 'Accept: application/vnd.github+json' \
+          "https://api.github.com/repos/local-inference-lab/hyperflare-recipes/pulls/${pr}" 2>/dev/null || true)"
+        if [[ -n "$json" ]]; then
+          parsed="$(printf '%s' "$json" | python3 -c 'import json,sys
+try:
+    d=json.load(sys.stdin)
+except Exception:
+    raise SystemExit(0)
+print("1" if d.get("merged") else "0")
+print(d.get("merge_commit_sha") or "")
+' 2>/dev/null || true)"
+          merged="$(printf '%s\n' "$parsed" | sed -n '1p')"
+          merge_sha="$(printf '%s\n' "$parsed" | sed -n '2p')"
+          if [[ "$merged" == "1" && "$merge_sha" =~ ^[0-9a-f]{40}$ ]]; then
+            if ! git cat-file -e "${merge_sha}^{commit}" 2>/dev/null; then
+              git fetch origin "$merge_sha" >/dev/null 2>&1 || true
+            fi
+            if git cat-file -e "${merge_sha}^{commit}" 2>/dev/null \
+                && git merge-base --is-ancestor "$merge_sha" HEAD; then
+              return 0
+            fi
+            # Merged upstream, but this checkout does not contain the landing commit
+            # (for example a pinned RECIPES_REF from before the merge). Keep going
+            # so the PR can still be applied locally.
+          elif [[ "$merged" == "0" && "$thorough" != "1" ]]; then
+            return 1
+          fi
+        fi
+      fi
+
+      want="$(_pr_combined_patch_id "$pr_ref")"
+      [[ -n "$want" ]] || return 1
+
+      # Fast path: GitHub squash subjects include "(#N)".
+      while read -r commit; do
+        [[ -z "$commit" ]] && continue
+        pid="$(git diff "${commit}^" "$commit" 2>/dev/null | git patch-id --stable | awk '{print $1}')"
+        if [[ -n "$pid" && "$pid" == "$want" ]]; then
+          return 0
+        fi
+      done < <(git log --first-parent --format='%H' --grep="(#${pr})" || true)
+
+      if [[ "$thorough" == "1" ]]; then
+        while read -r pid; do
+          pid="${pid%% *}"
+          if [[ -n "$pid" && "$pid" == "$want" ]]; then
+            return 0
+          fi
+        done < <(_first_parent_patch_ids)
+      fi
+
+      return 1
+    }
+
     IFS=', ' read -r -a _pr_list <<< "$RECIPES_PR_NUMBERS"
     for _pr in ${_pr_list[@]+"${_pr_list[@]}"}; do
       [[ -z "$_pr" ]] && continue
@@ -86,13 +176,22 @@ if [[ -n "$RECIPES_PR_NUMBERS" ]]; then
         echo "ERROR: Invalid PR number '$_pr' in RECIPES_PR_NUMBERS (expected positive integers)." >&2
         exit 1
       fi
-      echo "  -> Fetching & merging PR #${_pr}..."
+      echo "  -> Fetching PR #${_pr}..."
       git fetch origin "pull/${_pr}/head:refs/remotes/origin/pr-${_pr}"
+      if _recipes_pr_already_present "$_pr" 0; then
+        echo "  -> Skipping PR #${_pr}: already present in the current recipes tree (no-op)."
+        continue
+      fi
+      echo "  -> Merging PR #${_pr}..."
       if ! git -c user.name="Spark Local" -c user.email="local@localhost" \
           merge --no-edit --no-ff "refs/remotes/origin/pr-${_pr}"; then
         git merge --abort >/dev/null 2>&1 || true
+        if _recipes_pr_already_present "$_pr" 1; then
+          echo "  -> Skipping PR #${_pr}: already present in the current recipes tree (no-op)."
+          continue
+        fi
         echo "ERROR: Failed to cleanly merge upstream hyperflare-recipes PR #${_pr}." >&2
-        echo "       (If PR #${_pr} was already merged upstream or conflicts with another PR, remove it from RECIPES_PR_NUMBERS.)" >&2
+        echo "       (If PR #${_pr} conflicts with another listed PR, remove one of them from RECIPES_PR_NUMBERS.)" >&2
         exit 1
       fi
     done
@@ -124,3 +223,4 @@ echo "[OK] Official upstream NVIDIA HyperFlare stack built under $FLARE_ROOT."
 echo "  flare binary: $FLARE_ROOT/hyperflare/flare-cli/target/release/flare"
 echo "  ignition CLI: $FLARE_ROOT/recipes/.venv/bin/ignition"
 echo "Next step: MODEL=nano ./scripts/hyperflare-export.sh  (and/or MODEL=glimmer ./scripts/hyperflare-export.sh)"
+echo "After updating recipes, re-export / re-prepare the Mistral 5 core so it picks up merged kernel changes such as #631."

@@ -6,9 +6,13 @@
 #   OPT1  (default): 100% lossless target (native MXFP4/MXFP8/BF16, MTP k=5 [3..7], NVFP4 draft head, auto BF12 lm_head)
 #   OPT2a          : 8-bit MXFP8 GDP + untouched BF16 lm_head, MTP k=3                         -> 52.5-54 tok/s
 #   OPT3           : 8-bit MXFP8 GDP + untouched BF16 lm_head, MTP k=7                         -> 54-62 tok/s (78 peak)
+# After updating recipes, re-export / re-prepare this Mistral 5 core to pick up merged #631.
+# Optional LOSSY flag (not default): --dense-quantization mxfp8 (#812) for BF16 dense projections.
 #
 # For MODEL=glimmer (GLIMMER_KV_DTYPE=fp8|bf16):
 #   Official #588 muse_glimmer recipe: QAT ModelOpt NVFP4 + 50L Vision + 5-layer DFlash-2 (default 11 drafts, max 15)
+#   Optional draft-only flags (not default; verified output stays lossless):
+#     --draft-head-quantization nvfp4 (#805), --draft-body-quantization nvfp4 (#807)
 set -euo pipefail
 
 # shellcheck source=common.sh
