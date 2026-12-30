@@ -42,7 +42,7 @@ _read_record() {
   fi
 }
 
-NANO_KEY="nano-${FLARE_MODE}"
+NANO_KEY="$(_flare_core_record_key_for nano)"
 NANO_CORE="$(_read_record "$FLARE_ROOT/core-${NANO_KEY}.path")"
 if [[ -n "$NANO_CORE" && ! -f "$NANO_CORE" ]]; then
   NANO_CORE=""
@@ -63,7 +63,7 @@ else
   NANO_K="$NANO_DEFAULT_K"
 fi
 
-GLIMMER_KEY="glimmer-${GLIMMER_KV_DTYPE}"
+GLIMMER_KEY="$(_flare_core_record_key_for glimmer)"
 GLIMMER_CORE="$(_read_record "$FLARE_ROOT/core-${GLIMMER_KEY}.path")"
 if [[ -n "$GLIMMER_CORE" && ! -f "$GLIMMER_CORE" ]]; then
   GLIMMER_CORE=""
@@ -180,11 +180,26 @@ if [[ ! "$LLAMA_SWAP_TTL" =~ ^[0-9]+$ ]]; then
   echo "ERROR: Invalid LLAMA_SWAP_TTL='$LLAMA_SWAP_TTL' (expected non-negative integer seconds)." >&2
   exit 1
 fi
+case "$FLARE_MTP_ADAPTIVE_VERIFICATION" in
+  0|1) ;;
+  *)
+    echo "ERROR: Unknown FLARE_MTP_ADAPTIVE_VERIFICATION='$FLARE_MTP_ADAPTIVE_VERIFICATION' (expected 0 or 1)." >&2
+    exit 1
+    ;;
+esac
+if [[ -n "$FLARE_SERVE_MAX_CONCURRENCY" ]]; then
+  if [[ ! "$FLARE_SERVE_MAX_CONCURRENCY" =~ ^[0-9]+$ ]] || (( FLARE_SERVE_MAX_CONCURRENCY < 1 )); then
+    echo "ERROR: Invalid FLARE_SERVE_MAX_CONCURRENCY='$FLARE_SERVE_MAX_CONCURRENCY' (expected integer >= 1)." >&2
+    exit 1
+  fi
+fi
 
 # Generate llama-swap.yaml cleanly (never embeds API_KEY directly; uses ${env.LLAMA_SWAP_API_KEY})
 FLARE_BIN="$FLARE_BIN" \
 FLARE_SCHEDULER_POLICY="$FLARE_SCHEDULER_POLICY" \
 FLARE_MEMORY_LIMIT="$FLARE_MEMORY_LIMIT" \
+FLARE_SERVE_MAX_CONCURRENCY="$FLARE_SERVE_MAX_CONCURRENCY" \
+FLARE_MTP_ADAPTIVE_VERIFICATION="$FLARE_MTP_ADAPTIVE_VERIFICATION" \
 DEV_FP="$DEV_FP" \
 EXTRA_FLARE_ARGS="${EXTRA_FLARE_ARGS:-}" \
 LLAMA_SWAP_START_PORT="$LLAMA_SWAP_START_PORT" \
@@ -204,6 +219,8 @@ out_path = sys.argv[1]
 flare_bin = os.environ["FLARE_BIN"]
 policy = os.environ["FLARE_SCHEDULER_POLICY"]
 mem_limit = os.environ.get("FLARE_MEMORY_LIMIT", "")
+serve_concurrency = os.environ.get("FLARE_SERVE_MAX_CONCURRENCY", "")
+adaptive_verify = os.environ.get("FLARE_MTP_ADAPTIVE_VERIFICATION", "0") == "1"
 dev_fp = os.environ.get("DEV_FP", "")
 extra_args = shlex.split(os.environ.get("EXTRA_FLARE_ARGS", "")) if os.environ.get("EXTRA_FLARE_ARGS") else []
 start_port = int(os.environ["LLAMA_SWAP_START_PORT"])
@@ -222,6 +239,10 @@ def build_cmd(core_path, served_name, drafts):
         "--scheduler-policy", policy,
         "--mtp-draft-tokens", str(drafts),
     ]
+    if serve_concurrency:
+        parts.extend(["--max-concurrency", serve_concurrency])
+    if adaptive_verify:
+        parts.append("--mtp-adaptive-verification")
     if dev_fp:
         parts.extend(["--dangerously-approve-key", dev_fp, "--dangerously-accept-publisher", "local-development"])
     if mem_limit:

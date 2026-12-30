@@ -144,6 +144,13 @@ RECIPES_PR_NUMBERS="${RECIPES_PR_NUMBERS:-}"
 FLARE_MODE="${FLARE_MODE:-OPT1}"
 FLARE_MEMORY_LIMIT="${FLARE_MEMORY_LIMIT:-110G}"
 FLARE_SCHEDULER_POLICY="${FLARE_SCHEDULER_POLICY:-balanced}"
+case "$FLARE_SCHEDULER_POLICY" in
+  balanced|throughput|interactive) ;;
+  *)
+    echo "ERROR: Unknown FLARE_SCHEDULER_POLICY='$FLARE_SCHEDULER_POLICY' (expected balanced, throughput, or interactive)." >&2
+    exit 1
+    ;;
+esac
 FLARE_AUTOTUNE_EFFORT="${FLARE_AUTOTUNE_EFFORT:-audit}"
 FLARE_LOCK_GPU_CLOCKS="${FLARE_LOCK_GPU_CLOCKS:-0}"
 FLARE_MAX_CONCURRENCY="${FLARE_MAX_CONCURRENCY:-4}"
@@ -154,6 +161,54 @@ FLARE_EXPERT_SCALE_COMPRESSION="${FLARE_EXPERT_SCALE_COMPRESSION:-auto}"
 # Glimmer HyperFlare defaults (#588; parallel DFlash-2 supports up to 15 drafts)
 GLIMMER_KV_DTYPE="${GLIMMER_KV_DTYPE:-fp8}"
 GLIMMER_FLARE_DRAFT_TOKENS="${GLIMMER_FLARE_DRAFT_TOKENS:-11}"
+
+# Opt-in HyperFlare export/serve knobs. Empty / 0 keeps current lossless defaults.
+# Prefill chunk: empty = 4096 (nano) / 2048 (glimmer). Requires re-export.
+FLARE_PREFILL_CHUNK_SIZE="${FLARE_PREFILL_CHUNK_SIZE:-}"
+# 1 = export with --language-model-only (omit vision weights/graphs). Requires re-export.
+FLARE_LANGUAGE_MODEL_ONLY="${FLARE_LANGUAGE_MODEL_ONLY:-0}"
+# Nano only: empty = checkpoint dense precision. mxfp8 is LOSSY (#812).
+NANO_DENSE_QUANT="${NANO_DENSE_QUANT:-}"
+# Glimmer only: empty = checkpoint draft precision. nvfp4/mxfp8 change the draft model only.
+GLIMMER_DRAFT_HEAD_QUANT="${GLIMMER_DRAFT_HEAD_QUANT:-}"
+GLIMMER_DRAFT_BODY_QUANT="${GLIMMER_DRAFT_BODY_QUANT:-}"
+# Serve-time load reduction. Empty = omit --max-concurrency (engine default).
+FLARE_SERVE_MAX_CONCURRENCY="${FLARE_SERVE_MAX_CONCURRENCY:-}"
+# 1 = pass --mtp-adaptive-verification at serve time (lossless; package default otherwise).
+FLARE_MTP_ADAPTIVE_VERIFICATION="${FLARE_MTP_ADAPTIVE_VERIFICATION:-0}"
+
+# Opt-in vLLM Nightly knobs. Empty keeps current start.sh defaults.
+VLLM_MAX_NUM_BATCHED_TOKENS="${VLLM_MAX_NUM_BATCHED_TOKENS:-}"
+VLLM_NVFP4_GEMM_BACKEND="${VLLM_NVFP4_GEMM_BACKEND:-}"
+
+_flare_core_record_key_for() {
+  local model="$1"
+  local key=""
+  if [[ "$model" == "nano" ]]; then
+    key="nano-${FLARE_MODE}"
+    if [[ -n "$NANO_DENSE_QUANT" ]]; then
+      key="${key}-dense-${NANO_DENSE_QUANT}"
+    fi
+  elif [[ "$model" == "glimmer" ]]; then
+    key="glimmer-${GLIMMER_KV_DTYPE}"
+    if [[ -n "$GLIMMER_DRAFT_HEAD_QUANT" ]]; then
+      key="${key}-dhead-${GLIMMER_DRAFT_HEAD_QUANT}"
+    fi
+    if [[ -n "$GLIMMER_DRAFT_BODY_QUANT" ]]; then
+      key="${key}-dbody-${GLIMMER_DRAFT_BODY_QUANT}"
+    fi
+  else
+    echo "ERROR: _flare_core_record_key_for expected nano or glimmer, got '$model'." >&2
+    return 1
+  fi
+  if [[ "$FLARE_LANGUAGE_MODEL_ONLY" == "1" ]]; then
+    key="${key}-text"
+  fi
+  if [[ -n "$FLARE_PREFILL_CHUNK_SIZE" ]]; then
+    key="${key}-chunk-${FLARE_PREFILL_CHUNK_SIZE}"
+  fi
+  printf '%s' "$key"
+}
 
 # Optional llama-swap on-demand model auto-swapper (wraps exported HyperFlare cores on :8000/v1)
 LLAMA_SWAP_SERVICE="${LLAMA_SWAP_SERVICE:-spark-llama-swap}"

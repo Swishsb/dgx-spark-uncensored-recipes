@@ -55,7 +55,14 @@ if [[ "$MODEL" == "nano" ]]; then
   if [[ "$TEXT_ONLY" == "1" ]]; then
     VLLM_ARGS+=(--language-model-only)
   fi
-  SUMMARY_CFG="ctx=$MAX_MODEL_LEN, GMU=$GPU_MEMORY_UTILIZATION, MTP=$MTP_TOKENS, TEXT_ONLY=$TEXT_ONLY"
+  if [[ -n "$VLLM_MAX_NUM_BATCHED_TOKENS" ]]; then
+    if [[ ! "$VLLM_MAX_NUM_BATCHED_TOKENS" =~ ^[0-9]+$ ]] || (( VLLM_MAX_NUM_BATCHED_TOKENS < 1 )); then
+      echo "ERROR: Invalid VLLM_MAX_NUM_BATCHED_TOKENS='$VLLM_MAX_NUM_BATCHED_TOKENS' (expected integer >= 1)." >&2
+      exit 1
+    fi
+    VLLM_ARGS+=(--max-num-batched-tokens "$VLLM_MAX_NUM_BATCHED_TOKENS")
+  fi
+  SUMMARY_CFG="ctx=$MAX_MODEL_LEN, GMU=$GPU_MEMORY_UTILIZATION, MTP=$MTP_TOKENS, TEXT_ONLY=$TEXT_ONLY, batched=${VLLM_MAX_NUM_BATCHED_TOKENS:-default}"
 
 elif [[ "$MODEL" == "glimmer" ]]; then
   if [[ ! -f "$GLIMMER_MODEL_DIR/config.json" || ! -f "$GLIMMER_MODEL_DIR/model.safetensors.index.json" ]]; then
@@ -90,7 +97,14 @@ elif [[ "$MODEL" == "glimmer" ]]; then
   if [[ "$TEXT_ONLY" == "1" ]]; then
     VLLM_ARGS+=(--language-model-only)
   fi
-  SUMMARY_CFG="ctx=$GLIMMER_MAX_MODEL_LEN, GMU=$GLIMMER_GPU_MEMORY_UTILIZATION, DFlash2=$GLIMMER_DFLASH_TOKENS, TEXT_ONLY=$TEXT_ONLY"
+  if [[ -n "$VLLM_MAX_NUM_BATCHED_TOKENS" ]]; then
+    if [[ ! "$VLLM_MAX_NUM_BATCHED_TOKENS" =~ ^[0-9]+$ ]] || (( VLLM_MAX_NUM_BATCHED_TOKENS < 1 )); then
+      echo "ERROR: Invalid VLLM_MAX_NUM_BATCHED_TOKENS='$VLLM_MAX_NUM_BATCHED_TOKENS' (expected integer >= 1)." >&2
+      exit 1
+    fi
+    VLLM_ARGS+=(--max-num-batched-tokens "$VLLM_MAX_NUM_BATCHED_TOKENS")
+  fi
+  SUMMARY_CFG="ctx=$GLIMMER_MAX_MODEL_LEN, GMU=$GLIMMER_GPU_MEMORY_UTILIZATION, DFlash2=$GLIMMER_DFLASH_TOKENS, TEXT_ONLY=$TEXT_ONLY, batched=${VLLM_MAX_NUM_BATCHED_TOKENS:-default}"
 fi
 
 if [[ "$PULL_IMAGE" == "1" ]]; then
@@ -142,6 +156,16 @@ esac
 DOCKER_ENV_ARGS=(-e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True)
 if [[ -n "$API_KEY" ]]; then
   DOCKER_ENV_ARGS+=(-e "VLLM_API_KEY=${API_KEY}")
+fi
+if [[ -n "$VLLM_NVFP4_GEMM_BACKEND" ]]; then
+  case "$VLLM_NVFP4_GEMM_BACKEND" in
+    marlin|humming|cutlass|flashinfer_cutlass|auto) ;;
+    *)
+      echo "ERROR: Unknown VLLM_NVFP4_GEMM_BACKEND='$VLLM_NVFP4_GEMM_BACKEND' (expected marlin, humming, cutlass, flashinfer_cutlass, or auto)." >&2
+      exit 1
+      ;;
+  esac
+  DOCKER_ENV_ARGS+=(-e "VLLM_NVFP4_GEMM_BACKEND=${VLLM_NVFP4_GEMM_BACKEND}")
 fi
 
 echo "Starting $CONTAINER_NAME ($IMAGE)..."
