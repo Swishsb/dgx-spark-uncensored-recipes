@@ -31,19 +31,19 @@ BENCH_CONCURRENCY="${BENCH_CONCURRENCY:-1}"
 BENCH_PROMPT="${BENCH_PROMPT:-Write a Python function that returns the nth Fibonacci number using iteration. Keep the explanation to two sentences.}"
 BENCH_TIMEOUT="${BENCH_TIMEOUT:-300}"
 
-if ! _is_uint "$BENCH_RUNS" || (( BENCH_RUNS < 1 )); then
+if ! _is_uint "$BENCH_RUNS" || (( ${#BENCH_RUNS} > 6 || BENCH_RUNS < 1 )); then
   echo "ERROR: Invalid BENCH_RUNS='$BENCH_RUNS' (expected canonical integer >= 1)." >&2
   exit 1
 fi
-if ! _is_uint "$BENCH_MAX_TOKENS" || (( BENCH_MAX_TOKENS < 8 )); then
+if ! _is_uint "$BENCH_MAX_TOKENS" || (( ${#BENCH_MAX_TOKENS} > 7 || BENCH_MAX_TOKENS < 8 )); then
   echo "ERROR: Invalid BENCH_MAX_TOKENS='$BENCH_MAX_TOKENS' (expected canonical integer >= 8)." >&2
   exit 1
 fi
-if ! _is_uint "$BENCH_WARMUP"; then
+if ! _is_uint "$BENCH_WARMUP" || (( ${#BENCH_WARMUP} > 6 )); then
   echo "ERROR: Invalid BENCH_WARMUP='$BENCH_WARMUP' (expected canonical integer >= 0)." >&2
   exit 1
 fi
-if ! _is_uint "$BENCH_CONCURRENCY" || (( BENCH_CONCURRENCY < 1 )); then
+if ! _is_uint "$BENCH_CONCURRENCY" || (( ${#BENCH_CONCURRENCY} > 4 || BENCH_CONCURRENCY < 1 )); then
   echo "ERROR: Invalid BENCH_CONCURRENCY='$BENCH_CONCURRENCY' (expected canonical integer >= 1)." >&2
   exit 1
 fi
@@ -94,7 +94,12 @@ except Exception as exc:
 ids = [m["id"] for m in models_data.get("data", []) if isinstance(m, dict) and "id" in m]
 if model_id not in ids:
     raise SystemExit(f"ERROR: Expected {model_id!r} in {ids} (pass MODEL=nano or MODEL=glimmer to match the running server)")
-ttft_label = "warm" if warmup > 0 else "cold"
+if warmup > 0:
+    ttft_label = "warm"
+elif runs == 1:
+    ttft_label = "cold"
+else:
+    ttft_label = f"mixed: 1 cold + {runs - 1} warm"
 print(f"[OK] /v1/models advertises: {ids}")
 print(f"  URL:         {base_url}/v1")
 print(f"  Model:       {kind} / {model_id}")
@@ -102,8 +107,10 @@ print(f"  Concurrency: {concurrency} stream(s)")
 print(f"  Runs:        warmup={warmup} measured={runs} max_tokens={max_tokens}")
 if warmup > 0:
     print("  Note:        TTFT is warm-prefix (identical prompt across runs after warmup). Label results with the Spark/GB10 you measured.")
+elif runs == 1:
+    print("  Note:        BENCH_WARMUP=0, BENCH_RUNS=1 (single cold/unwarmed run). Label results with the Spark/GB10 you measured.")
 else:
-    print("  Note:        BENCH_WARMUP=0 (run 1 TTFT is cold/unwarmed; subsequent runs share prompt prefix). Label results with the Spark/GB10 you measured.")
+    print("  Note:        BENCH_WARMUP=0 (run 1 TTFT is cold/unwarmed; runs 2..N share prompt prefix). Label results with the Spark/GB10 you measured.")
 
 def sampling(stream_idx=0):
     user_prompt = prompt if concurrency == 1 else f"[Stream {stream_idx + 1}] {prompt}"
@@ -195,6 +202,8 @@ def one_stream(stream_idx=0):
         raise RuntimeError(f"Truncated SSE stream on stream {stream_idx + 1}: missing [DONE] sentinel (finish_reason={finish_reason!r}, chars={text_chars})")
     if finish_reason is None:
         raise RuntimeError(f"Incomplete SSE stream on stream {stream_idx + 1}: missing finish_reason (chars={text_chars})")
+    if finish_reason not in ("stop", "length"):
+        raise RuntimeError(f"Failed SSE completion on stream {stream_idx + 1}: unexpected finish_reason={finish_reason!r}")
     total = max(t1 - t0, 1e-6)
     saw_first_token = ttft is not None
     completion = usage.get("completion_tokens")
@@ -202,13 +211,12 @@ def one_stream(stream_idx=0):
     decode_tps = None
     e2e_tps = None
     valid_completion = isinstance(completion, int) and not isinstance(completion, bool) and completion > 0
-    if not valid_completion and text_chars == 0:
-        raise RuntimeError(f"Empty SSE completion on stream {stream_idx + 1}: no streamed text and no completion_tokens usage")
-    if valid_completion:
-        e2e_tps = completion / total
-        # First generated token is counted in TTFT; remaining tokens form decode.
-        if saw_first_token and completion > 1 and total > ttft:
-            decode_tps = (completion - 1) / (total - ttft)
+    if not valid_completion:
+        raise RuntimeError(f"Incomplete SSE usage on stream {stream_idx + 1}: missing positive completion_tokens (got {completion!r}, chars={text_chars})")
+    e2e_tps = completion / total
+    # First generated token is counted in TTFT; remaining tokens form decode.
+    if saw_first_token and completion > 1 and total > ttft:
+        decode_tps = (completion - 1) / (total - ttft)
     return {
         "ttft_ms": (ttft * 1000.0) if saw_first_token else None,
         "t_first": (t0 + ttft) if saw_first_token else None,

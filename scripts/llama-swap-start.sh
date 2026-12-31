@@ -13,9 +13,20 @@ if [[ ! -x "$LLAMA_SWAP_BIN" ]]; then
   exit 1
 fi
 
-FLARE_BIN="${FLARE_BIN:-$FLARE_ROOT/hyperflare/flare-cli/target/release/flare}"
+FLARE_BIN="$(_resolve_flare_bin)"
 if [[ ! -x "$FLARE_BIN" ]]; then
   echo "ERROR: flare binary not found at $FLARE_BIN. Run ./scripts/hyperflare-build.sh first." >&2
+  exit 1
+fi
+
+if [[ -n "$FLARE_CORE_RECORD" ]]; then
+  echo "ERROR: Global FLARE_CORE_RECORD='$FLARE_CORE_RECORD' is ambiguous in llama-swap-start.sh (serves Nano and Glimmer independently)." >&2
+  echo "       Use NANO_CORE_RECORD=<key> and/or GLIMMER_CORE_RECORD=<key> instead." >&2
+  exit 1
+fi
+if [[ -n "$FLARE_SERVE_DRAFT_TOKENS" ]]; then
+  echo "ERROR: Global FLARE_SERVE_DRAFT_TOKENS='$FLARE_SERVE_DRAFT_TOKENS' is ambiguous in llama-swap-start.sh (Nano and Glimmer have independent draft graphs)." >&2
+  echo "       Use NANO_SERVE_DRAFT_TOKENS=<k> and/or GLIMMER_SERVE_DRAFT_TOKENS=<k> instead." >&2
   exit 1
 fi
 
@@ -106,35 +117,32 @@ case "$LLAMA_SWAP_PRELOAD" in
     ;;
 esac
 
-# Derive local-development publisher fingerprint for unattended flare runs
-DEV_FP=""
-DEV_PUB_JSON="$HOME/.config/flare/development-publisher.json"
-if [[ -f "$DEV_PUB_JSON" ]]; then
-  DEV_FP="$(python3 -c '
-import hashlib, json, sys
-data = json.load(open(sys.argv[1]))
-if not isinstance(data, list):
-    sys.exit(1)
-entry = next((e for e in data if isinstance(e, dict) and (e.get("namespace") == "local-development" or e.get("development") is True)), None)
-if entry is None:
-    sys.exit(1)
-pk = entry.get("public_key")
-raw = bytes.fromhex(pk) if isinstance(pk, str) else bytes(pk)
-if len(raw) != 32:
-    sys.exit(1)
-print(hashlib.sha256(raw).hexdigest())
-' "$DEV_PUB_JSON")" || {
-    echo "ERROR: Failed to parse local-development public_key from $DEV_PUB_JSON." >&2
-    exit 1
-  }
-fi
-
 # Validate serve-time config before stopping any running services.
-if ! _is_uint "$LLAMA_SWAP_START_PORT" || (( LLAMA_SWAP_START_PORT < 1024 || LLAMA_SWAP_START_PORT > 65000 )); then
+if [[ -z "${HOST//[[:space:]]/}" ]] || [[ "$HOST" == *$'\n'* || "$HOST" == *$'\r'* ]]; then
+  echo "ERROR: Invalid HOST='$HOST' for llama-swap." >&2
+  exit 1
+fi
+if ! _uint_in_range "$PORT" 1 65535; then
+  echo "ERROR: Invalid PORT='$PORT' (expected canonical integer 1..65535)." >&2
+  exit 1
+fi
+if [[ -n "$NANO_CORE" ]]; then
+  _validate_served_model_name "$NANO_SERVED_NAME" "NANO_SERVED_NAME"
+fi
+if [[ -n "$GLIMMER_CORE" ]]; then
+  _validate_served_model_name "$GLIMMER_SERVED_NAME" "GLIMMER_SERVED_NAME"
+fi
+if [[ -n "$NANO_CORE" && -n "$GLIMMER_CORE" && "$NANO_SERVED_NAME" == "$GLIMMER_SERVED_NAME" ]]; then
+  echo "ERROR: NANO_SERVED_NAME and GLIMMER_SERVED_NAME must be distinct in llama-swap-start.sh (both are '$NANO_SERVED_NAME')." >&2
+  exit 1
+fi
+_validate_api_key "$API_KEY"
+_validate_memory_limit "$FLARE_MEMORY_LIMIT"
+if ! _uint_in_range "$LLAMA_SWAP_START_PORT" 1024 65000; then
   echo "ERROR: Invalid LLAMA_SWAP_START_PORT='$LLAMA_SWAP_START_PORT' (expected canonical integer 1024..65000)." >&2
   exit 1
 fi
-if ! _is_uint "$LLAMA_SWAP_TTL"; then
+if ! _uint_in_range "$LLAMA_SWAP_TTL" 0 8640000; then
   echo "ERROR: Invalid LLAMA_SWAP_TTL='$LLAMA_SWAP_TTL' (expected canonical non-negative integer seconds)." >&2
   exit 1
 fi
@@ -147,12 +155,26 @@ case "$FLARE_MTP_ADAPTIVE_VERIFICATION" in
 esac
 for _cvar in FLARE_SERVE_MAX_CONCURRENCY NANO_SERVE_MAX_CONCURRENCY GLIMMER_SERVE_MAX_CONCURRENCY; do
   _cval="${!_cvar:-}"
-  if [[ -n "$_cval" ]] && { ! _is_uint "$_cval" || (( _cval < 1 )); }; then
-    echo "ERROR: Invalid ${_cvar}='${_cval}' (expected canonical integer >= 1)." >&2
+  if [[ -n "$_cval" ]] && ! _uint_in_range "$_cval" 1 64; then
+    echo "ERROR: Invalid ${_cvar}='${_cval}' (expected canonical integer 1..64)." >&2
     exit 1
   fi
 done
 unset _cvar _cval
+for _dvar in NANO_SERVE_DRAFT_TOKENS GLIMMER_SERVE_DRAFT_TOKENS; do
+  _dval="${!_dvar:-}"
+  if [[ -n "$_dval" ]] && ! _uint_in_range "$_dval" 0 64; then
+    echo "ERROR: Invalid ${_dvar}='${_dval}' (expected canonical integer >= 0)." >&2
+    exit 1
+  fi
+done
+unset _dvar _dval
+if [[ -n "$NANO_SERVE_DRAFT_TOKENS" ]]; then
+  NANO_K="$NANO_SERVE_DRAFT_TOKENS"
+fi
+if [[ -n "$GLIMMER_SERVE_DRAFT_TOKENS" ]]; then
+  GLIMMER_K="$GLIMMER_SERVE_DRAFT_TOKENS"
+fi
 case "$FLARE_LOSSLESS_KV_COMPRESSION" in
   ""|off|cpu|gpu) ;;
   *)
@@ -161,12 +183,11 @@ case "$FLARE_LOSSLESS_KV_COMPRESSION" in
     ;;
 esac
 _validate_kv_cache_extend "$FLARE_KV_CACHE_EXTEND"
-if [[ -n "${EXTRA_FLARE_ARGS:-}" ]]; then
-  _split_extra_flare_args "$EXTRA_FLARE_ARGS" >/dev/null
-fi
+_validate_prefix_cache_memory "$FLARE_PREFIX_CACHE_MEMORY"
+_parse_and_validate_extra_flare_args "${EXTRA_FLARE_ARGS:-}" "$FLARE_LOSSLESS_KV_COMPRESSION"
 if [[ "$FLARE_LOSSLESS_KV_COMPRESSION" == "cpu" || "$FLARE_LOSSLESS_KV_COMPRESSION" == "gpu" ]]; then
-  if ! _has_prefix_cache_offload_tier "${EXTRA_FLARE_ARGS:-}" ""; then
-    echo "ERROR: FLARE_LOSSLESS_KV_COMPRESSION=${FLARE_LOSSLESS_KV_COMPRESSION} requires a prefix-cache offload tier (--prefix-cache-memory/disk/pool in EXTRA_FLARE_ARGS)." >&2
+  if (( EXTRA_HAS_POSITIVE_OFFLOAD != 1 )) && [[ "$FLARE_PREFIX_CACHE_MEMORY_BYTES" == "0" ]]; then
+    echo "ERROR: FLARE_LOSSLESS_KV_COMPRESSION=${FLARE_LOSSLESS_KV_COMPRESSION} requires a positive prefix-cache offload tier (e.g. FLARE_PREFIX_CACHE_MEMORY=8G, or --prefix-cache-disk with non-zero limit / --prefix-cache-pool in EXTRA_FLARE_ARGS)." >&2
     exit 1
   fi
 fi
@@ -174,7 +195,8 @@ fi
 # Probe supported flare run flags once before generating llama-swap.yaml (and before stopping live services).
 FLARE_PASS_KV_CODEC=""
 FLARE_PASS_KV_EXTEND=""
-if [[ -n "$FLARE_LOSSLESS_KV_COMPRESSION" || -n "$FLARE_KV_CACHE_EXTEND" ]]; then
+FLARE_PASS_PREFIX_MEM=""
+if [[ -n "$FLARE_LOSSLESS_KV_COMPRESSION" || -n "$FLARE_KV_CACHE_EXTEND" || -n "$FLARE_PREFIX_CACHE_MEMORY" ]]; then
   FLARE_RUN_HELP="$("$FLARE_BIN" run --help 2>&1 || true)"
   if [[ -n "$FLARE_LOSSLESS_KV_COMPRESSION" ]]; then
     if grep -Fq -- "--lossless-kv-compression" <<< "$FLARE_RUN_HELP"; then
@@ -192,69 +214,64 @@ if [[ -n "$FLARE_LOSSLESS_KV_COMPRESSION" || -n "$FLARE_KV_CACHE_EXTEND" ]]; the
       exit 1
     fi
   fi
+  if [[ -n "$FLARE_PREFIX_CACHE_MEMORY" ]]; then
+    if grep -Fq -- "--prefix-cache-memory" <<< "$FLARE_RUN_HELP"; then
+      FLARE_PASS_PREFIX_MEM="$FLARE_PREFIX_CACHE_MEMORY"
+    else
+      echo "ERROR: FLARE_PREFIX_CACHE_MEMORY='$FLARE_PREFIX_CACHE_MEMORY' requested --prefix-cache-memory, but installed flare does not support it." >&2
+      exit 1
+    fi
+  fi
 fi
 
 # Resolve per-model effective serve concurrency and validate runtime compatibility BEFORE stopping live services.
 NANO_EFF_CONC="${NANO_SERVE_MAX_CONCURRENCY:-$FLARE_SERVE_MAX_CONCURRENCY}"
-if [[ -z "$NANO_EFF_CONC" ]] && _is_uint "$NANO_REC_CONC" && (( NANO_REC_CONC > 8 )); then
+if [[ -z "$NANO_EFF_CONC" ]] && _uint_in_range "$NANO_REC_CONC" 9 64; then
   NANO_EFF_CONC="$NANO_REC_CONC"
 fi
 GLIMMER_EFF_CONC="${GLIMMER_SERVE_MAX_CONCURRENCY:-$FLARE_SERVE_MAX_CONCURRENCY}"
-if [[ -z "$GLIMMER_EFF_CONC" ]] && _is_uint "$GLIMMER_REC_CONC" && (( GLIMMER_REC_CONC > 8 )); then
+if [[ -z "$GLIMMER_EFF_CONC" ]] && _uint_in_range "$GLIMMER_REC_CONC" 9 64; then
   GLIMMER_EFF_CONC="$GLIMMER_REC_CONC"
 fi
+
+DEV_PUB_JSON="$HOME/.config/flare/development-publisher.json"
+NANO_DEV_FP=""
+NANO_DEV_NS="local-development"
+GLIMMER_DEV_FP=""
+GLIMMER_DEV_NS="local-development"
 
 if [[ -n "$NANO_CORE" ]]; then
   _validate_runtime_core_compat \
     "$FLARE_BIN" "$NANO_CORE" "$NANO_MANIFEST" "$NANO_REC_CONC" "$NANO_REC_K" "nano" \
-    "$NANO_EFF_CONC" "$NANO_K" "$FLARE_MTP_ADAPTIVE_VERIFICATION" "$FLARE_PASS_KV_CODEC"
+    "$NANO_EFF_CONC" "$NANO_K" "$FLARE_MTP_ADAPTIVE_VERIFICATION" "$FLARE_PASS_KV_CODEC" "0" "$NANO_KEY"
+  if [[ -f "$DEV_PUB_JSON" ]]; then
+    _dev_meta="$(_resolve_dev_publisher_fp "$DEV_PUB_JSON" "$VALIDATED_SIGNER_FP" "$VALIDATED_SIGNER_NS")"
+    if [[ -n "$_dev_meta" ]]; then
+      IFS=$'\t' read -r NANO_DEV_FP NANO_DEV_NS <<< "$_dev_meta"
+    fi
+  fi
 fi
 if [[ -n "$GLIMMER_CORE" ]]; then
   _validate_runtime_core_compat \
     "$FLARE_BIN" "$GLIMMER_CORE" "$GLIMMER_MANIFEST" "$GLIMMER_REC_CONC" "$GLIMMER_REC_K" "glimmer" \
-    "$GLIMMER_EFF_CONC" "$GLIMMER_K" "$FLARE_MTP_ADAPTIVE_VERIFICATION" "$FLARE_PASS_KV_CODEC"
-fi
-
-# Stop any running HyperFlare or previous llama-swap services first
-for svc in "$LLAMA_SWAP_SERVICE" "$FLARE_SERVICE" "nemochonk-hyperflare"; do
-  systemctl --user stop "${svc}.service" >/dev/null 2>&1 || true
-  systemctl --user reset-failed "${svc}.service" >/dev/null 2>&1 || true
-done
-
-# Check for any other active CUDA compute processes holding unified memory
-if [[ "${FORCE:-0}" != "1" ]] && command -v nvidia-smi >/dev/null 2>&1; then
-  ACTIVE_GPU_APPS="$(nvidia-smi --query-compute-apps=pid,process_name,used_memory --format=csv,noheader 2>/dev/null | sed '/^[[:space:]]*$/d' || true)"
-  if [[ -n "$ACTIVE_GPU_APPS" ]]; then
-    echo "ERROR: Another CUDA compute process is currently using the GPU:" >&2
-    echo "$ACTIVE_GPU_APPS" >&2
-    echo "Stop it first to avoid UMA OOM (or set FORCE=1 to override)." >&2
-    exit 1
+    "$GLIMMER_EFF_CONC" "$GLIMMER_K" "$FLARE_MTP_ADAPTIVE_VERIFICATION" "$FLARE_PASS_KV_CODEC" "0" "$GLIMMER_KEY"
+  if [[ -f "$DEV_PUB_JSON" ]]; then
+    _dev_meta="$(_resolve_dev_publisher_fp "$DEV_PUB_JSON" "$VALIDATED_SIGNER_FP" "$VALIDATED_SIGNER_NS")"
+    if [[ -n "$_dev_meta" ]]; then
+      IFS=$'\t' read -r GLIMMER_DEV_FP GLIMMER_DEV_NS <<< "$_dev_meta"
+    fi
   fi
 fi
+unset _dev_meta
 
 mkdir -p "$FLARE_ROOT"
 LLAMA_SWAP_CONFIG="$FLARE_ROOT/llama-swap.yaml"
+LLAMA_SWAP_TMP="$FLARE_ROOT/.llama-swap.yaml.tmp.$$"
 LLAMA_SWAP_ENV_FILE="$FLARE_ROOT/.llama-swap.env"
 CLEANUP_ENV=0
-trap 'if [[ "$CLEANUP_ENV" == "1" ]]; then rm -f "$LLAMA_SWAP_ENV_FILE"; fi' EXIT
+trap 'rm -f "$LLAMA_SWAP_TMP"; if [[ "$CLEANUP_ENV" == "1" ]]; then rm -f "$LLAMA_SWAP_ENV_FILE"; fi' EXIT
 
-if [[ -n "$API_KEY" ]]; then
-  umask 077
-  python3 -c '
-import sys
-key = sys.argv[1]
-if "\n" in key or "\r" in key:
-    raise SystemExit("ERROR: API_KEY must not contain newline characters.")
-escaped = key.replace("\\", "\\\\").replace("\"", "\\\"")
-with open(sys.argv[2], "w", encoding="utf-8") as f:
-    f.write(f"LLAMA_SWAP_API_KEY=\"{escaped}\"\n")
-' "$API_KEY" "$LLAMA_SWAP_ENV_FILE"
-  CLEANUP_ENV=1
-else
-  rm -f "$LLAMA_SWAP_ENV_FILE"
-fi
-
-# Generate llama-swap.yaml cleanly (never embeds API_KEY directly; uses ${env.LLAMA_SWAP_API_KEY})
+# Generate & validate llama-swap.yaml BEFORE stopping any running services (never embeds API_KEY directly; uses ${env.LLAMA_SWAP_API_KEY})
 FLARE_BIN="$FLARE_BIN" \
 FLARE_SCHEDULER_POLICY="$FLARE_SCHEDULER_POLICY" \
 FLARE_MEMORY_LIMIT="$FLARE_MEMORY_LIMIT" \
@@ -262,24 +279,30 @@ FLARE_SERVE_MAX_CONCURRENCY="$FLARE_SERVE_MAX_CONCURRENCY" \
 FLARE_MTP_ADAPTIVE_VERIFICATION="$FLARE_MTP_ADAPTIVE_VERIFICATION" \
 FLARE_PASS_KV_CODEC="$FLARE_PASS_KV_CODEC" \
 FLARE_PASS_KV_EXTEND="$FLARE_PASS_KV_EXTEND" \
+FLARE_PASS_PREFIX_MEM="$FLARE_PASS_PREFIX_MEM" \
 FLARE_LANGUAGE_MODEL_ONLY="$FLARE_LANGUAGE_MODEL_ONLY" \
-DEV_FP="$DEV_FP" \
+NANO_DEV_FP="$NANO_DEV_FP" \
+NANO_DEV_NS="$NANO_DEV_NS" \
+GLIMMER_DEV_FP="$GLIMMER_DEV_FP" \
+GLIMMER_DEV_NS="$GLIMMER_DEV_NS" \
 EXTRA_FLARE_ARGS="${EXTRA_FLARE_ARGS:-}" \
 LLAMA_SWAP_START_PORT="$LLAMA_SWAP_START_PORT" \
 LLAMA_SWAP_TTL="$LLAMA_SWAP_TTL" \
 HAS_API_KEY="$([[ -n "$API_KEY" ]] && echo 1 || echo 0)" \
 PRELOAD_ID="$PRELOAD_ID" \
+NANO_KEY="$NANO_KEY" \
 NANO_CORE="$NANO_CORE" \
 NANO_MANIFEST="$NANO_MANIFEST" \
 NANO_SERVED_NAME="$NANO_SERVED_NAME" \
 NANO_K="$NANO_K" \
 NANO_EFF_CONC="$NANO_EFF_CONC" \
+GLIMMER_KEY="$GLIMMER_KEY" \
 GLIMMER_CORE="$GLIMMER_CORE" \
 GLIMMER_MANIFEST="$GLIMMER_MANIFEST" \
 GLIMMER_SERVED_NAME="$GLIMMER_SERVED_NAME" \
 GLIMMER_K="$GLIMMER_K" \
 GLIMMER_EFF_CONC="$GLIMMER_EFF_CONC" \
-python3 - "$LLAMA_SWAP_CONFIG" <<'PYEOF'
+python3 - "$LLAMA_SWAP_TMP" <<'PYEOF'
 import json, os, shlex, sys
 
 out_path = sys.argv[1]
@@ -289,8 +312,8 @@ mem_limit = os.environ.get("FLARE_MEMORY_LIMIT", "")
 adaptive_mode = os.environ.get("FLARE_MTP_ADAPTIVE_VERIFICATION", "auto")
 kv_codec = os.environ.get("FLARE_PASS_KV_CODEC", "")
 kv_extend = os.environ.get("FLARE_PASS_KV_EXTEND", "")
+prefix_mem = os.environ.get("FLARE_PASS_PREFIX_MEM", "")
 text_only = os.environ.get("FLARE_LANGUAGE_MODEL_ONLY", "0") == "1"
-dev_fp = os.environ.get("DEV_FP", "")
 extra_args = shlex.split(os.environ.get("EXTRA_FLARE_ARGS", "")) if os.environ.get("EXTRA_FLARE_ARGS") else []
 start_port = int(os.environ["LLAMA_SWAP_START_PORT"])
 global_ttl = int(os.environ["LLAMA_SWAP_TTL"])
@@ -308,7 +331,7 @@ def load_manifest(path):
             pass
     return {}
 
-def build_cmd(core_path, served_name, drafts, eff_conc):
+def build_cmd(core_path, served_name, drafts, eff_conc, dev_fp, dev_ns):
     parts = [
         flare_bin, "run", core_path,
         "--offline",
@@ -329,8 +352,10 @@ def build_cmd(core_path, served_name, drafts, eff_conc):
         parts.extend(["--lossless-kv-compression", kv_codec])
     if kv_extend:
         parts.extend(["--kv-cache-extend", kv_extend])
+    if prefix_mem:
+        parts.extend(["--prefix-cache-memory", prefix_mem])
     if dev_fp:
-        parts.extend(["--dangerously-approve-key", dev_fp, "--dangerously-accept-publisher", "local-development"])
+        parts.extend(["--dangerously-approve-key", dev_fp, "--dangerously-accept-publisher", dev_ns or "local-development"])
     if mem_limit:
         parts.extend(["--memory-limit", mem_limit])
     parts.extend(extra_args)
@@ -342,28 +367,53 @@ def build_cmd(core_path, served_name, drafts, eff_conc):
             rendered.append(shlex.quote(p))
     return " ".join(rendered)
 
-def describe_nano(manifest, drafts):
-    mode = manifest.get("flare_mode") or "OPT1"
+def describe_nano(manifest, drafts, record_key):
+    mode = manifest.get("flare_mode")
     lossless = manifest.get("lossless_target")
-    if lossless is True:
-        prec = f"lossless target ({mode})"
-    elif lossless is False:
-        prec = f"non-lossless export ({mode})"
+    if mode:
+        if lossless is True:
+            prec = f"lossless target ({mode})"
+        elif lossless is False:
+            prec = f"non-lossless export ({mode})"
+        else:
+            prec = f"mode {mode}"
     else:
-        prec = f"mode {mode}"
+        rk = (record_key or "").lower()
+        if rk.startswith("nano-opt2a"):
+            prec = "non-lossless legacy record (OPT2a)"
+        elif rk.startswith("nano-opt3"):
+            prec = "non-lossless legacy record (OPT3)"
+        elif rk.startswith("nano-opt1"):
+            prec = "legacy OPT1 record (unverified manifest)"
+        else:
+            prec = "unknown precision (legacy record)"
     spec = f"MTP k={drafts}" if int(drafts) > 0 else "no speculation"
     return f"Mistral 5 Nano ({prec}, 30L Pixtral Vision, {spec})"
 
-def describe_glimmer(manifest, drafts):
-    kv = manifest.get("kv_dtype") or "bf16"
+def describe_glimmer(manifest, drafts, record_key):
+    kv = manifest.get("kv_dtype")
+    if kv:
+        kv_label = "BF16 KV (lossless)" if kv == "bf16" else f"{kv.upper()} KV"
+    else:
+        rk = (record_key or "").lower()
+        if rk.startswith("glimmer-fp8"):
+            kv_label = "FP8 KV (legacy record)"
+        elif rk.startswith("glimmer-bf16"):
+            kv_label = "BF16 KV (legacy record)"
+        else:
+            kv_label = "unknown KV precision (legacy record)"
     is_text = manifest.get("language_model_only")
     if is_text is None:
         is_text = text_only
     vision = "text-only" if is_text else "50L Vision"
-    kv_label = "BF16 KV (lossless)" if kv == "bf16" else f"{kv.upper()} KV"
     spec = f"DFlash-2 k={drafts}" if int(drafts) > 0 else "no speculation"
-    lossless_target = manifest.get("lossless_target", True)
-    target_label = "QAT NVFP4 target" if lossless_target else "QAT NVFP4 (non-lossless opts)"
+    lossless_target = manifest.get("lossless_target")
+    if lossless_target is True:
+        target_label = "QAT NVFP4 target"
+    elif lossless_target is False:
+        target_label = "QAT NVFP4 (non-lossless opts)"
+    else:
+        target_label = "QAT NVFP4 (legacy record)"
     return f"{target_label}, {kv_label}, {vision}, {spec}"
 
 models = []
@@ -372,16 +422,22 @@ if os.environ.get("NANO_CORE"):
     models.append((
         os.environ["NANO_SERVED_NAME"],
         "Mistral 5 Nano 95B-A7B Uncensored (HyperFlare)",
-        describe_nano(nm, os.environ["NANO_K"]),
-        build_cmd(os.environ["NANO_CORE"], os.environ["NANO_SERVED_NAME"], os.environ["NANO_K"], os.environ.get("NANO_EFF_CONC", "")),
+        describe_nano(nm, os.environ["NANO_K"], os.environ.get("NANO_KEY", "")),
+        build_cmd(
+            os.environ["NANO_CORE"], os.environ["NANO_SERVED_NAME"], os.environ["NANO_K"],
+            os.environ.get("NANO_EFF_CONC", ""), os.environ.get("NANO_DEV_FP", ""), os.environ.get("NANO_DEV_NS", "local-development"),
+        ),
     ))
 if os.environ.get("GLIMMER_CORE"):
     gm = load_manifest(os.environ.get("GLIMMER_MANIFEST", ""))
     models.append((
         os.environ["GLIMMER_SERVED_NAME"],
         "Muse Glimmer 1.5 30B NVFP4 Abliterated (HyperFlare)",
-        describe_glimmer(gm, os.environ["GLIMMER_K"]),
-        build_cmd(os.environ["GLIMMER_CORE"], os.environ["GLIMMER_SERVED_NAME"], os.environ["GLIMMER_K"], os.environ.get("GLIMMER_EFF_CONC", "")),
+        describe_glimmer(gm, os.environ["GLIMMER_K"], os.environ.get("GLIMMER_KEY", "")),
+        build_cmd(
+            os.environ["GLIMMER_CORE"], os.environ["GLIMMER_SERVED_NAME"], os.environ["GLIMMER_K"],
+            os.environ.get("GLIMMER_EFF_CONC", ""), os.environ.get("GLIMMER_DEV_FP", ""), os.environ.get("GLIMMER_DEV_NS", "local-development"),
+        ),
     ))
 
 lines = [
@@ -421,11 +477,44 @@ with open(out_path, "w", encoding="utf-8") as f:
     f.write("\n".join(lines) + "\n")
 PYEOF
 
-# Validate generated config before starting systemd service
+# Validate generated config BEFORE stopping any running services.
 if [[ -n "$API_KEY" ]]; then
-  LLAMA_SWAP_API_KEY="$API_KEY" "$LLAMA_SWAP_BIN" -validate -config "$LLAMA_SWAP_CONFIG"
+  LLAMA_SWAP_API_KEY="$API_KEY" "$LLAMA_SWAP_BIN" -validate -config "$LLAMA_SWAP_TMP"
 else
-  "$LLAMA_SWAP_BIN" -validate -config "$LLAMA_SWAP_CONFIG"
+  "$LLAMA_SWAP_BIN" -validate -config "$LLAMA_SWAP_TMP"
+fi
+
+# Stop any running HyperFlare or previous llama-swap services now that config & cores are fully validated.
+for svc in "$LLAMA_SWAP_SERVICE" "$FLARE_SERVICE" "nemochonk-hyperflare"; do
+  systemctl --user stop "${svc}.service" >/dev/null 2>&1 || true
+  systemctl --user reset-failed "${svc}.service" >/dev/null 2>&1 || true
+done
+
+# Check for any other active CUDA compute processes holding unified memory
+if [[ "${FORCE:-0}" != "1" ]] && command -v nvidia-smi >/dev/null 2>&1; then
+  ACTIVE_GPU_APPS="$(nvidia-smi --query-compute-apps=pid,process_name,used_memory --format=csv,noheader 2>/dev/null | sed '/^[[:space:]]*$/d' || true)"
+  if [[ -n "$ACTIVE_GPU_APPS" ]]; then
+    echo "ERROR: Another CUDA compute process is currently using the GPU:" >&2
+    echo "$ACTIVE_GPU_APPS" >&2
+    echo "Stop it first to avoid UMA OOM (or set FORCE=1 to override)." >&2
+    exit 1
+  fi
+fi
+
+mv -f "$LLAMA_SWAP_TMP" "$LLAMA_SWAP_CONFIG"
+
+if [[ -n "$API_KEY" ]]; then
+  umask 077
+  printf '%s' "$API_KEY" | python3 -c '
+import sys
+key = sys.stdin.read()
+escaped = key.replace("\\", "\\\\").replace("\"", "\\\"")
+with open(sys.argv[1], "w", encoding="utf-8") as f:
+    f.write(f"LLAMA_SWAP_API_KEY=\"{escaped}\"\n")
+' "$LLAMA_SWAP_ENV_FILE"
+  CLEANUP_ENV=1
+else
+  rm -f "$LLAMA_SWAP_ENV_FILE"
 fi
 
 if [[ "$HOST" == *:* && "$HOST" != \[*\] ]]; then

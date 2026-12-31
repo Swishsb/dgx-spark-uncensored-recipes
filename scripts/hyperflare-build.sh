@@ -190,10 +190,64 @@ if [[ ! -d "$FLARE_ROOT/hyperflare" ]]; then
 fi
 _checkout_ref "$FLARE_ROOT/hyperflare" "$HYPERFLARE_REF"
 _merge_upstream_prs "$FLARE_ROOT/hyperflare" "NVIDIA/hyperflare-inference" "HYPERFLARE_PR_NUMBERS" "$HYPERFLARE_PR_NUMBERS"
+CARGO_PROFILE_DIR="release"
+CARGO_PROFILE_ARGS=(--release)
+if { [[ -f "$FLARE_ROOT/hyperflare/flare-cli/Cargo.toml" ]] && grep -Eq '^\[profile\.dist\]' "$FLARE_ROOT/hyperflare/flare-cli/Cargo.toml"; } || \
+   { [[ -f "$FLARE_ROOT/hyperflare/Cargo.toml" ]] && grep -Eq '^\[profile\.dist\]' "$FLARE_ROOT/hyperflare/Cargo.toml"; }; then
+  CARGO_PROFILE_DIR="dist"
+  CARGO_PROFILE_ARGS=(--profile dist)
+fi
+CARGO_ARTIFACTS_JSON="$FLARE_ROOT/.cargo-build-artifacts.jsonl"
+trap 'rm -f "$CARGO_ARTIFACTS_JSON"' EXIT
 (
   cd "$FLARE_ROOT/hyperflare/flare-cli"
-  cargo build --release --locked
+  if [[ -n "$FLARE_RUSTFLAGS" ]]; then
+    echo "  -> Building flare with ${CARGO_PROFILE_ARGS[*]} (RUSTFLAGS='${FLARE_RUSTFLAGS}')"
+    RUSTFLAGS="$FLARE_RUSTFLAGS" cargo build --locked "${CARGO_PROFILE_ARGS[@]}" --message-format=json-render-diagnostics > "$CARGO_ARTIFACTS_JSON"
+  else
+    echo "  -> Building flare with ${CARGO_PROFILE_ARGS[*]}"
+    cargo build --locked "${CARGO_PROFILE_ARGS[@]}" --message-format=json-render-diagnostics > "$CARGO_ARTIFACTS_JSON"
+  fi
 )
+BUILT_FLARE_BIN="$(python3 - "$CARGO_ARTIFACTS_JSON" <<'PY'
+import json, sys
+exe = ""
+with open(sys.argv[1], "r", encoding="utf-8", errors="replace") as f:
+    for raw in f:
+        raw = raw.strip()
+        if not raw.startswith("{"):
+            continue
+        try:
+            msg = json.loads(raw)
+        except Exception:
+            continue
+        if msg.get("reason") != "compiler-artifact":
+            continue
+        tgt = msg.get("target") or {}
+        if tgt.get("name") == "flare" and "bin" in (tgt.get("kind") or []):
+            cand = msg.get("executable")
+            if isinstance(cand, str) and cand:
+                exe = cand
+print(exe)
+PY
+)"
+rm -f "$CARGO_ARTIFACTS_JSON"
+if [[ -z "$BUILT_FLARE_BIN" ]]; then
+  # Fallback if cargo did not emit compiler-artifact JSON (e.g. wrapper shim).
+  # Relative CARGO_TARGET_DIR is resolved by Cargo relative to the build working directory ($FLARE_ROOT/hyperflare/flare-cli).
+  if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
+    _fallback_target="$(cd "$FLARE_ROOT/hyperflare/flare-cli" && _abs_path "$CARGO_TARGET_DIR")"
+    BUILT_FLARE_BIN="${_fallback_target}/${CARGO_BUILD_TARGET:+${CARGO_BUILD_TARGET}/}${CARGO_PROFILE_DIR}/flare"
+    unset _fallback_target
+  else
+    BUILT_FLARE_BIN="$FLARE_ROOT/hyperflare/flare-cli/target/${CARGO_BUILD_TARGET:+${CARGO_BUILD_TARGET}/}${CARGO_PROFILE_DIR}/flare"
+  fi
+fi
+if [[ ! -x "$BUILT_FLARE_BIN" ]]; then
+  echo "ERROR: Expected built flare binary was not found or not executable at: $BUILT_FLARE_BIN" >&2
+  exit 1
+fi
+printf '%s\n' "$BUILT_FLARE_BIN" > "$FLARE_ROOT/flare-bin.path"
 
 echo "=== 2. Clone/update & sync official local-inference-lab/hyperflare-recipes (${RECIPES_REF}) ==="
 if [[ ! -d "$FLARE_ROOT/recipes" ]]; then
@@ -234,8 +288,8 @@ _merge_upstream_prs "$FLARE_ROOT/recipes" "local-inference-lab/hyperflare-recipe
 )
 
 echo "[OK] Official upstream NVIDIA HyperFlare stack built under $FLARE_ROOT."
-echo "  flare binary: $FLARE_ROOT/hyperflare/flare-cli/target/release/flare"
+echo "  flare binary: $BUILT_FLARE_BIN (recorded in $FLARE_ROOT/flare-bin.path)"
 echo "  ignition CLI: $FLARE_ROOT/recipes/.venv/bin/ignition"
-echo "Host check:  $FLARE_ROOT/hyperflare/flare-cli/target/release/flare doctor  (verifies Linux THP / mapped-host bandwidth, #1433)"
+echo "Host check:  $BUILT_FLARE_BIN doctor  (verifies Linux THP / mapped-host bandwidth, #1433)"
 echo "Next step:   MODEL=nano ./scripts/hyperflare-export.sh  (and/or MODEL=glimmer ./scripts/hyperflare-export.sh)"
 echo "After updating recipes, re-export / re-prepare both cores to pick up merged kernels (#746/flashinfer#786, flashinfer#847, #630, #810, #788, #832)."

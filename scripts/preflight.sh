@@ -37,16 +37,26 @@ else
   warn "Could not read /proc/meminfo (not running on Linux?)"
 fi
 
+GPU_NAME=""
+DRIVER_VER=""
+DRIVER_MAJOR=""
 if command -v nvidia-smi >/dev/null 2>&1; then
-  GPU_NAME="$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -n1 | xargs || true)"
-  DRIVER_VER="$(nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>/dev/null | head -n1 | xargs || true)"
-  DRIVER_MAJOR="${DRIVER_VER%%.*}"
-  if [[ -z "$GPU_NAME" && -z "$DRIVER_VER" ]]; then
-    fail "nvidia-smi is installed but failed to query the GPU/driver"
+  NSMI_RC=0
+  NSMI_RAW="$(nvidia-smi --query-gpu=name,driver_version --format=csv,noheader 2>&1)" || NSMI_RC=$?
+  NSMI_FIRST="$(printf '%s\n' "$NSMI_RAW" | sed -n '1{s/^[[:space:]]*//;s/[[:space:]]*$//;p;q}')"
+  if (( NSMI_RC != 0 )) || [[ -z "$NSMI_FIRST" || "$NSMI_FIRST" != *,* ]]; then
+    fail "nvidia-smi query failed (exit ${NSMI_RC}): ${NSMI_FIRST:-no output}"
   else
-    ok "GPU: ${GPU_NAME:-unknown} | NVIDIA Driver: ${DRIVER_VER:-unknown}"
-    if [[ "$DRIVER_MAJOR" =~ ^[0-9]+$ ]] && (( 10#$DRIVER_MAJOR < 595 )); then
-      warn "Driver ${DRIVER_VER} (< 595; R580 fails) may hit cudaErrorUnsupportedPtxVersion on vllm:nightly cu132 wheels. Update DGX OS / driver to R595+ (verified 620.x)."
+    GPU_NAME="$(printf '%s' "$NSMI_FIRST" | awk -F',' '{gsub(/^[[:space:]]+|[[:space:]]+$/, "", $1); print $1}')"
+    DRIVER_VER="$(printf '%s' "$NSMI_FIRST" | awk -F',' '{gsub(/^[[:space:]]+|[[:space:]]+$/, "", $2); print $2}')"
+    DRIVER_MAJOR="${DRIVER_VER%%.*}"
+    if [[ -z "$GPU_NAME" || ! "$DRIVER_VER" =~ ^[0-9]+(\.[0-9]+)+$ ]]; then
+      fail "nvidia-smi returned unparseable GPU/driver info: '${NSMI_FIRST}'"
+    else
+      ok "GPU: ${GPU_NAME} | NVIDIA Driver: ${DRIVER_VER}"
+      if _is_uint "$DRIVER_MAJOR" && (( ${#DRIVER_MAJOR} <= 4 && DRIVER_MAJOR < 595 )); then
+        warn "Driver ${DRIVER_VER} (< 595; R580 fails) may hit cudaErrorUnsupportedPtxVersion on vllm:nightly cu132 wheels. Update DGX OS / driver to R595+ (verified 620.x)."
+      fi
     fi
   fi
 else
@@ -237,7 +247,7 @@ if [[ -r "${THP_DIR}/enabled" && -r "${THP_DIR}/defrag" ]]; then
   fi
 fi
 
-FLARE_BIN_CHECK="${FLARE_BIN:-$FLARE_ROOT/hyperflare/flare-cli/target/release/flare}"
+FLARE_BIN_CHECK="$(_resolve_flare_bin)"
 if [[ -x "$FLARE_BIN_CHECK" ]]; then
   ok "HyperFlare binary built: ${FLARE_BIN_CHECK} (run '${FLARE_BIN_CHECK} doctor' for full THP/host preflight)"
 fi
@@ -287,14 +297,22 @@ if (( IS_GB10 == 1 )); then
 
   # 3. Live GPU graphics clock check (note: clocks.max.graphics is VBIOS max; EC latch #391208 appears as 500-850 MHz current clock under load).
   if command -v nvidia-smi >/dev/null 2>&1; then
-    CLK_LINE="$(nvidia-smi --query-gpu=clocks.max.graphics,clocks.current.graphics,utilization.gpu --format=csv,noheader,nounits 2>/dev/null | head -n1 || true)"
-    MAX_GR_CLK="$(printf '%s' "$CLK_LINE" | awk -F',' '{gsub(/[[:space:]]/, "", $1); print $1}')"
-    CUR_GR_CLK="$(printf '%s' "$CLK_LINE" | awk -F',' '{gsub(/[[:space:]]/, "", $2); print $2}')"
-    GPU_UTIL="$(printf '%s' "$CLK_LINE" | awk -F',' '{gsub(/[[:space:]]/, "", $3); print $3}')"
-    if _is_uint "$CUR_GR_CLK" && _is_uint "$GPU_UTIL" && (( GPU_UTIL >= 50 && CUR_GR_CLK < 1500 )); then
-      warn "GPU graphics clock is only ${CUR_GR_CLK} MHz at ${GPU_UTIL}% utilization (VBIOS max=${MAX_GR_CLK:-?} MHz) — likely GB10 EC clock latch (#391208) or a low static clock cap; full AC power-off clears EC latch."
-    elif _is_uint "$MAX_GR_CLK"; then
-      ok "GPU graphics clock: VBIOS max=${MAX_GR_CLK} MHz, current=${CUR_GR_CLK:-?} MHz at ${GPU_UTIL:-?}% util (note: EC clock latch #391208 only shows under load as 500-850 MHz)"
+    CLK_RC=0
+    CLK_RAW="$(nvidia-smi --query-gpu=clocks.max.graphics,clocks.current.graphics,utilization.gpu --format=csv,noheader,nounits 2>&1)" || CLK_RC=$?
+    CLK_LINE="$(printf '%s\n' "$CLK_RAW" | sed -n '1{s/^[[:space:]]*//;s/[[:space:]]*$//;p;q}')"
+    if (( CLK_RC != 0 )) || [[ -z "$CLK_LINE" || "$CLK_LINE" != *,*,* ]]; then
+      warn "Could not query GPU graphics clock (exit ${CLK_RC}): ${CLK_LINE:-no output}"
+    else
+      MAX_GR_CLK="$(printf '%s' "$CLK_LINE" | awk -F',' '{gsub(/[[:space:]]/, "", $1); print $1}')"
+      CUR_GR_CLK="$(printf '%s' "$CLK_LINE" | awk -F',' '{gsub(/[[:space:]]/, "", $2); print $2}')"
+      GPU_UTIL="$(printf '%s' "$CLK_LINE" | awk -F',' '{gsub(/[[:space:]]/, "", $3); print $3}')"
+      if ! _is_uint "$MAX_GR_CLK" || ! _is_uint "$CUR_GR_CLK" || ! _is_uint "$GPU_UTIL"; then
+        warn "GPU graphics clock query returned non-numeric fields: '${CLK_LINE}'"
+      elif (( ${#CUR_GR_CLK} <= 6 && ${#GPU_UTIL} <= 4 && GPU_UTIL >= 50 && CUR_GR_CLK < 1500 )); then
+        warn "GPU graphics clock is only ${CUR_GR_CLK} MHz at ${GPU_UTIL}% utilization (VBIOS max=${MAX_GR_CLK} MHz) — likely GB10 EC clock latch (#391208) or a low static clock cap; full AC power-off clears EC latch."
+      else
+        ok "GPU graphics clock: VBIOS max=${MAX_GR_CLK} MHz, current=${CUR_GR_CLK} MHz at ${GPU_UTIL}% util (note: EC clock latch #391208 only shows under load as 500-850 MHz)"
+      fi
     fi
   fi
 
@@ -339,8 +357,32 @@ PY
   fi
   if [[ -r /proc/uptime ]]; then
     UPTIME_DAYS="$(awk '{printf "%d", $1/86400}' /proc/uptime 2>/dev/null || echo 0)"
-    if [[ "$UPTIME_DAYS" =~ ^[0-9]+$ ]] && (( UPTIME_DAYS >= 7 )); then
+    if _is_uint "$UPTIME_DAYS" && (( ${#UPTIME_DAYS} <= 6 && UPTIME_DAYS >= 7 )); then
       warn "Host uptime is ${UPTIME_DAYS} days — if prefill speed has drifted down after warm reboots/long uptime, a full AC cold boot restores full GB10 prefill speed (dgx-spark-playbooks#127)."
+    fi
+  fi
+
+  # 6. R615/R620 CoherentGPUMemoryMode=numa check (NVIDIA Forum #389131: default/driver mode can cause 22 MB/s load stalls and ~9x slower first inference on GB10).
+  NVIDIA_PARAMS_FILE="${NVIDIA_PARAMS_FILE:-/proc/driver/nvidia/params}"
+  if _is_uint "${DRIVER_MAJOR:-}" && (( ${#DRIVER_MAJOR} <= 4 && DRIVER_MAJOR >= 615 )) && [[ -r "$NVIDIA_PARAMS_FILE" ]]; then
+    COHERENT_MODE="$(awk '/^CoherentGPUMemoryMode:[[:space:]]*/ { sub(/^CoherentGPUMemoryMode:[[:space:]]*/, ""); gsub(/["[:space:]]/, ""); print; exit }' "$NVIDIA_PARAMS_FILE" 2>/dev/null || true)"
+    if [[ "$COHERENT_MODE" == "numa" ]]; then
+      ok "NVIDIA CoherentGPUMemoryMode: numa (optimal for R615+/R620 GB10 UMA)"
+    else
+      warn "Driver ${DRIVER_VER} (>= 615) has CoherentGPUMemoryMode='${COHERENT_MODE:-default}' (not 'numa') — can cause 22 MB/s load stalls and slow first inference on DGX Spark (NVIDIA Forum #389131). Fix: echo 'options nvidia NVreg_CoherentGPUMemoryMode=numa' | sudo tee /etc/modprobe.d/99-coherent-numa.conf && sudo update-initramfs -u && sudo reboot"
+    fi
+  fi
+
+  # 7. vm.swappiness check on 128 GB unified memory.
+  VM_SWAPPINESS_FILE="${VM_SWAPPINESS_FILE:-/proc/sys/vm/swappiness}"
+  if [[ -r "$VM_SWAPPINESS_FILE" ]]; then
+    SWAPPINESS="$(tr -d '[:space:]' < "$VM_SWAPPINESS_FILE" 2>/dev/null || true)"
+    if _is_uint "$SWAPPINESS" && (( ${#SWAPPINESS} <= 4 )); then
+      if (( SWAPPINESS > 10 )); then
+        warn "vm.swappiness=${SWAPPINESS} (> 10) on 128 GB UMA — high swappiness can prematurely swap host pages under large LLM + KV cache pressure. Consider: echo 'vm.swappiness=1' | sudo tee /etc/sysctl.d/99-spark-uma.conf && sudo sysctl --system"
+      else
+        ok "vm.swappiness=${SWAPPINESS} (<= 10, UMA-friendly)"
+      fi
     fi
   fi
 fi
