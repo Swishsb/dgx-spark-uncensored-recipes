@@ -26,6 +26,7 @@ if [[ "${FORCE:-0}" != "1" ]] && command -v systemctl >/dev/null 2>&1; then
 fi
 
 VLLM_ARGS=()
+DOCKER_VOLUME_ARGS=(-v "$MODEL_DIR":/model:ro)
 SUMMARY_CFG=""
 
 if [[ "$MODEL" == "nano" ]]; then
@@ -85,13 +86,15 @@ elif [[ "$MODEL" == "glimmer" ]]; then
     --reasoning-parser muse_glimmer
   )
   if (( GLIMMER_DFLASH_TOKENS > 0 )); then
-    if [[ ! -f "$GLIMMER_MODEL_DIR/assistant/config.json" || ! -f "$GLIMMER_MODEL_DIR/assistant/model.safetensors" ]]; then
-      echo "ERROR: DFlash-2 assistant not found in $GLIMMER_MODEL_DIR/assistant. Run MODEL=glimmer ./scripts/download.sh (or set GLIMMER_DFLASH_TOKENS=0)." >&2
+    if [[ ! -f "$GLIMMER_ASSISTANT_DIR/config.json" || ! -f "$GLIMMER_ASSISTANT_DIR/model.safetensors" ]]; then
+      echo "ERROR: DFlash-2 assistant not found in $GLIMMER_ASSISTANT_DIR." >&2
+      echo "Run: MODEL=glimmer GLIMMER_ASSISTANT_REPO=$GLIMMER_ASSISTANT_REPO ./scripts/download.sh  (or set GLIMMER_DFLASH_TOKENS=0)." >&2
       exit 1
     fi
+    DOCKER_VOLUME_ARGS+=(-v "$GLIMMER_ASSISTANT_DIR":/assistant:ro)
     VLLM_ARGS+=(
       --max-num-seqs "$GLIMMER_MAX_NUM_SEQS"
-      --speculative-config "{\"method\":\"dflash\",\"model\":\"/model/assistant\",\"num_speculative_tokens\":${GLIMMER_DFLASH_TOKENS}}"
+      --speculative-config "{\"method\":\"dflash\",\"model\":\"/assistant\",\"num_speculative_tokens\":${GLIMMER_DFLASH_TOKENS}}"
     )
   fi
   if [[ "$TEXT_ONLY" == "1" ]]; then
@@ -157,15 +160,16 @@ DOCKER_ENV_ARGS=(-e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True)
 if [[ -n "$API_KEY" ]]; then
   DOCKER_ENV_ARGS+=(-e "VLLM_API_KEY=${API_KEY}")
 fi
-if [[ -n "$VLLM_NVFP4_GEMM_BACKEND" ]]; then
-  case "$VLLM_NVFP4_GEMM_BACKEND" in
-    marlin|humming|cutlass|flashinfer_cutlass|auto) ;;
+if [[ -n "$VLLM_LINEAR_BACKEND" ]]; then
+  case "$VLLM_LINEAR_BACKEND" in
+    auto|marlin|humming|cutlass|flashinfer_cutlass|flashinfer_cutedsl|flashinfer_b12x|b12x) ;;
     *)
-      echo "ERROR: Unknown VLLM_NVFP4_GEMM_BACKEND='$VLLM_NVFP4_GEMM_BACKEND' (expected marlin, humming, cutlass, flashinfer_cutlass, or auto)." >&2
+      echo "ERROR: Unknown VLLM_LINEAR_BACKEND='$VLLM_LINEAR_BACKEND' (expected auto, marlin, humming, cutlass, flashinfer_cutlass, flashinfer_cutedsl, flashinfer_b12x, or b12x)." >&2
       exit 1
       ;;
   esac
-  DOCKER_ENV_ARGS+=(-e "VLLM_NVFP4_GEMM_BACKEND=${VLLM_NVFP4_GEMM_BACKEND}")
+  VLLM_ARGS+=(--linear-backend "$VLLM_LINEAR_BACKEND")
+  SUMMARY_CFG="${SUMMARY_CFG}, linear_backend=${VLLM_LINEAR_BACKEND}"
 fi
 
 echo "Starting $CONTAINER_NAME ($IMAGE)..."
@@ -182,7 +186,7 @@ docker run -d \
   --ulimit memlock=-1 \
   --ulimit stack=67108864 \
   "${DOCKER_ENV_ARGS[@]}" \
-  -v "$MODEL_DIR":/model:ro \
+  "${DOCKER_VOLUME_ARGS[@]}" \
   "$IMAGE" \
   "${VLLM_ARGS[@]}" >/dev/null
 

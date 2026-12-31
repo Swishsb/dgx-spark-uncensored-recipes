@@ -6,8 +6,8 @@
 #   OPT1  (default): 100% lossless target (native MXFP4/MXFP8/BF16, MTP k=5 [3..7], NVFP4 draft head, auto BF12 lm_head)
 #   OPT2a          : 8-bit MXFP8 GDP + untouched BF16 lm_head, MTP k=3                         -> 52.5-54 tok/s
 #   OPT3           : 8-bit MXFP8 GDP + untouched BF16 lm_head, MTP k=7                         -> 54-62 tok/s (78 peak)
-# After updating recipes, re-export / re-prepare this Mistral 5 core to pick up merged kernel changes (#746/#786/#847/#630/#810).
-# Optional 100% lossless flag: NANO_MOE_W2_COMPACT=e4m1 / --moe-w2-compact e4m1 (#746/#786, 6-bit bit-exact).
+# After updating recipes, re-export / re-prepare this Mistral 5 core to pick up merged kernel changes (#746/flashinfer#786, flashinfer#847, #630, #810).
+# Optional 100% lossless flag: NANO_MOE_W2_COMPACT=e4m1 / --moe-w2-compact e4m1 (#746/flashinfer#786, 6-bit bit-exact).
 # Optional LOSSY flag (not default): NANO_DENSE_QUANT=mxfp8 / --dense-quantization mxfp8 (#812).
 # Optional: FLARE_LANGUAGE_MODEL_ONLY=1, FLARE_PREFILL_CHUNK_SIZE=<tokens>.
 #
@@ -88,7 +88,7 @@ esac
 
 _require_export_flag() {
   local help_text="$1" flag="$2" env_name="$3"
-  if ! printf '%s\n' "$help_text" | grep -q -- "$flag"; then
+  if ! printf '%s\n' "$help_text" | grep -Fq -- "$flag"; then
     echo "ERROR: $env_name requested $flag, but installed hyperflare-recipes does not support it." >&2
     echo "Update to latest upstream main with: ./scripts/hyperflare-build.sh" >&2
     exit 1
@@ -188,6 +188,9 @@ if [[ "$MODEL" == "nano" ]]; then
   W2_COMPACT_FLAG=()
   if [[ -n "$NANO_MOE_W2_COMPACT" ]]; then
     _require_export_flag "$NANO_HELP" "--moe-w2-compact" "NANO_MOE_W2_COMPACT"
+    if [[ "$FLARE_EXPERT_SCALE_COMPRESSION" == "csf" || "$FLARE_EXPERT_SCALE_COMPRESSION" == "native" ]]; then
+      echo "[INFO] NANO_MOE_W2_COMPACT=${NANO_MOE_W2_COMPACT} supersedes FLARE_EXPERT_SCALE_COMPRESSION=${FLARE_EXPERT_SCALE_COMPRESSION} (omitting --expert-scale-compression)."
+    fi
     W2_COMPACT_FLAG=(--moe-w2-compact "$NANO_MOE_W2_COMPACT")
     SCALE_COMP_LABEL="w2-compact-${NANO_MOE_W2_COMPACT} (bit-exact lossless)"
   elif [[ "$FLARE_EXPERT_SCALE_COMPRESSION" == "auto" ]]; then
@@ -286,22 +289,33 @@ elif [[ "$MODEL" == "glimmer" ]]; then
 
   if (( DRAFT_TOKENS > 0 )); then
     if [[ ! -s "$GLIMMER_ASSISTANT_DIR/config.json" || ! -s "$GLIMMER_ASSISTANT_DIR/model.safetensors" ]]; then
-      echo "ERROR: DFlash-2 assistant not found in $GLIMMER_ASSISTANT_DIR. Run MODEL=glimmer ./scripts/download.sh first." >&2
+      echo "ERROR: DFlash-2 assistant not found in $GLIMMER_ASSISTANT_DIR." >&2
+      echo "Run: MODEL=glimmer GLIMMER_ASSISTANT_REPO=$GLIMMER_ASSISTANT_REPO ./scripts/download.sh" >&2
       exit 1
     fi
   fi
 
-  if [[ "$GLIMMER_DRAFT_HEAD_QUANT" == "nvfp4" ]]; then
+  if [[ -n "$GLIMMER_DRAFT_HEAD_QUANT" ]]; then
     LM_HEAD_ALGO="$(python3 -c '
 import json, sys
 cfg = json.load(open(sys.argv[1]))
 ql = (cfg.get("quantization_config") or {}).get("quantized_layers") or {}
-entry = ql.get("lm_head") or {}
-print(entry.get("quant_algo") or "")
+entry = ql.get("lm_head")
+if isinstance(entry, dict):
+    print(entry.get("quant_algo") or "QUANTIZED")
+elif entry is not None:
+    print("QUANTIZED")
+else:
+    print("")
 ' "$GLIMMER_MODEL_DIR/config.json" 2>/dev/null || true)"
-    if [[ "$LM_HEAD_ALGO" == "W4A16_NVFP4" ]]; then
-      echo "ERROR: GLIMMER_DRAFT_HEAD_QUANT=nvfp4 (#805) is redundant and rejected by upstream hyperflare-recipes when the checkpoint lm_head is already W4A16_NVFP4 (such as satellitedown/Muse-Glimmer-1.5-30B-NVFP4-Abliterated)." >&2
+    if [[ "$GLIMMER_DRAFT_HEAD_QUANT" == "nvfp4" && ( "$LM_HEAD_ALGO" == "W4A16_NVFP4" || "$LM_HEAD_ALGO" == "NVFP4" ) ]]; then
+      echo "ERROR: GLIMMER_DRAFT_HEAD_QUANT=nvfp4 (#805) is redundant and rejected by upstream hyperflare-recipes when the checkpoint lm_head is already ${LM_HEAD_ALGO} (such as satellitedown/Muse-Glimmer-1.5-30B-NVFP4-Abliterated)." >&2
       echo "       Use GLIMMER_DRAFT_BODY_QUANT=nvfp4 (#807) instead, or reserve GLIMMER_DRAFT_HEAD_QUANT=nvfp4 for FP8/BF16-lm_head checkpoints." >&2
+      exit 1
+    fi
+    if [[ "$GLIMMER_DRAFT_HEAD_QUANT" == "mxfp8" && -n "$LM_HEAD_ALGO" ]]; then
+      echo "ERROR: GLIMMER_DRAFT_HEAD_QUANT=mxfp8 (#805) requires an unquantized BF16 lm_head, but this checkpoint lm_head is ${LM_HEAD_ALGO}." >&2
+      echo "       Use GLIMMER_DRAFT_BODY_QUANT=nvfp4 (#807) instead." >&2
       exit 1
     fi
   fi
@@ -338,7 +352,7 @@ print(entry.get("quant_algo") or "")
   GLIMMER_HELP=""
   if [[ -n "$GLIMMER_DRAFT_HEAD_QUANT" || -n "$GLIMMER_DRAFT_BODY_QUANT" || "$FLARE_LANGUAGE_MODEL_ONLY" == "1" ]]; then
     GLIMMER_HELP="$("$IGNITION_BIN" export muse-glimmer-1.5-30b-nvfp4 --help 2>&1 || true)"
-    if [[ -z "$GLIMMER_HELP" ]] || ! printf '%s\n' "$GLIMMER_HELP" | grep -q -- "--mtp-draft-tokens\|--kv-cache-dtype\|Usage"; then
+    if [[ -z "$GLIMMER_HELP" ]] || ! printf '%s\n' "$GLIMMER_HELP" | grep -qE -- '--mtp-draft-tokens|--kv-cache-dtype'; then
       GLIMMER_HELP="$("$IGNITION_BIN" export "$STAGE_DIR" --help 2>&1 || true)"
     fi
   fi

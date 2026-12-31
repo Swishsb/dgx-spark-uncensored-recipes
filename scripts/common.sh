@@ -187,12 +187,13 @@ GLIMMER_DRAFT_HEAD_QUANT="${GLIMMER_DRAFT_HEAD_QUANT:-}"
 GLIMMER_DRAFT_BODY_QUANT="${GLIMMER_DRAFT_BODY_QUANT:-}"
 # Serve-time load reduction. Empty = omit --max-concurrency (engine default).
 FLARE_SERVE_MAX_CONCURRENCY="${FLARE_SERVE_MAX_CONCURRENCY:-}"
-# 1 = pass --mtp-adaptive-verification at serve time (lossless; package default otherwise).
-FLARE_MTP_ADAPTIVE_VERIFICATION="${FLARE_MTP_ADAPTIVE_VERIFICATION:-0}"
+# Adaptive verification at serve time: auto (default: honor exported core, which is adaptive-on) | 1/on | 0/off (--no-mtp-adaptive-verification).
+FLARE_MTP_ADAPTIVE_VERIFICATION="${FLARE_MTP_ADAPTIVE_VERIFICATION:-auto}"
 
 # Opt-in vLLM Nightly knobs. Empty keeps current start.sh defaults.
 VLLM_MAX_NUM_BATCHED_TOKENS="${VLLM_MAX_NUM_BATCHED_TOKENS:-}"
-VLLM_NVFP4_GEMM_BACKEND="${VLLM_NVFP4_GEMM_BACKEND:-}"
+# vLLM --linear-backend override (replaces removed VLLM_NVFP4_GEMM_BACKEND env var in vllm:nightly).
+VLLM_LINEAR_BACKEND="${VLLM_LINEAR_BACKEND:-${VLLM_NVFP4_GEMM_BACKEND:-}}"
 
 _flare_core_record_key_for() {
   local model="$1"

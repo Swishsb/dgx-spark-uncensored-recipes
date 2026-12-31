@@ -180,16 +180,50 @@ if command -v systemctl >/dev/null 2>&1; then
   fi
 fi
 
-# Check Linux Transparent Hugepages (THP) for HyperFlare mapped-host serving (NVIDIA/hyperflare-inference#1433).
-if [[ -r /sys/kernel/mm/transparent_hugepage/enabled && -r /sys/kernel/mm/transparent_hugepage/defrag ]]; then
-  THP_ENABLED="$(sed -nE 's/.*\[([^]]+)\].*/\1/p' /sys/kernel/mm/transparent_hugepage/enabled | head -n1)"
-  THP_DEFRAG="$(sed -nE 's/.*\[([^]]+)\].*/\1/p' /sys/kernel/mm/transparent_hugepage/defrag | head -n1)"
-  if [[ "$THP_ENABLED" == "never" ]]; then
-    warn "Transparent hugepages disabled (enabled=never, defrag=${THP_DEFRAG:-unknown}); base-page fallback can cut mapped-host memory bandwidth. Run 'flare doctor' for /etc/tmpfiles.d/flare-thp.conf remediation (enabled=madvise, defrag=never)."
+# Check Linux Transparent Hugepages (THP / 2 MiB mTHP) matching NVIDIA/hyperflare-inference#1433 (`flare doctor` host.thp).
+THP_DIR="${THP_SYSFS_DIR:-/sys/kernel/mm/transparent_hugepage}"
+if [[ -r "${THP_DIR}/enabled" && -r "${THP_DIR}/defrag" ]]; then
+  THP_ENABLED="$(sed -nE 's/.*\[([^]]+)\].*/\1/p' "${THP_DIR}/enabled" | head -n1)"
+  THP_DEFRAG="$(sed -nE 's/.*\[([^]]+)\].*/\1/p' "${THP_DIR}/defrag" | head -n1)"
+  THP_PMD_BYTES=""
+  if [[ -r "${THP_DIR}/hpage_pmd_size" ]]; then
+    THP_PMD_BYTES="$(tr -d '[:space:]' < "${THP_DIR}/hpage_pmd_size" 2>/dev/null || true)"
+  fi
+  THP_LARGE_PMD=0
+  if [[ "$THP_PMD_BYTES" =~ ^[0-9]+$ ]] && (( THP_PMD_BYTES > 2097152 )); then
+    THP_LARGE_PMD=1
+  fi
+  THP_2M=""
+  if (( THP_LARGE_PMD == 1 )) && [[ -r "${THP_DIR}/hugepages-2048kB/enabled" ]]; then
+    THP_2M="$(sed -nE 's/.*\[([^]]+)\].*/\1/p' "${THP_DIR}/hugepages-2048kB/enabled" | head -n1)"
+  fi
+  THP_REM="enabled=madvise, defrag=never"
+  if (( THP_LARGE_PMD == 1 )); then
+    THP_REM="enabled=madvise, defrag=never, hugepages-2048kB/enabled=inherit"
+  fi
+
+  if [[ "$THP_ENABLED" != "always" && "$THP_ENABLED" != "madvise" && "$THP_ENABLED" != "never" ]] || \
+     [[ "$THP_DEFRAG" != "always" && "$THP_DEFRAG" != "defer" && "$THP_DEFRAG" != "defer+madvise" && "$THP_DEFRAG" != "madvise" && "$THP_DEFRAG" != "never" ]]; then
+    warn "Transparent hugepages could not be parsed cleanly (enabled=${THP_ENABLED:-unknown}, defrag=${THP_DEFRAG:-unknown}). Run 'flare doctor' to verify (${THP_REM})."
+  elif [[ "$THP_ENABLED" == "never" ]]; then
+    warn "Transparent hugepages disabled (enabled=never, defrag=${THP_DEFRAG}); base-page fallback can cut mapped-host memory bandwidth. Run 'flare doctor' for /etc/tmpfiles.d/flare-thp.conf remediation (${THP_REM})."
+  elif (( THP_LARGE_PMD == 1 )); then
+    # Large PMD (e.g. 512 MiB on ARM64 64 KiB-page DGX Spark kernels): defrag must be never (or madvise with enabled=always), and 2 MiB mTHP must be active.
+    if [[ "$THP_DEFRAG" == "always" || "$THP_DEFRAG" == "defer" || "$THP_DEFRAG" == "defer+madvise" ]] || \
+       { [[ "$THP_ENABLED" == "madvise" ]] && [[ "$THP_DEFRAG" == "madvise" ]]; }; then
+      warn "Transparent hugepages enabled=${THP_ENABLED}, defrag=${THP_DEFRAG} on large-PMD kernel (${THP_PMD_BYTES} B) can stall compaction / block non-blocking MappedHost pre-faulting. Run 'flare doctor' (${THP_REM})."
+    elif [[ -n "$THP_2M" ]] && {
+      { [[ "$THP_DEFRAG" == "never" ]] && [[ "$THP_2M" != "always" && "$THP_2M" != "inherit" && "$THP_2M" != "madvise" ]]; } ||
+      { [[ "$THP_ENABLED" == "always" && "$THP_DEFRAG" == "madvise" ]] && [[ "$THP_2M" != "always" && "$THP_2M" != "inherit" ]]; }
+    }; then
+      warn "Transparent hugepages 2 MiB mTHP is '${THP_2M}' on large-PMD kernel (enabled=${THP_ENABLED}, defrag=${THP_DEFRAG}); fragmented regions fall back to base pages. Run 'flare doctor' (${THP_REM})."
+    else
+      ok "Transparent hugepages: enabled=${THP_ENABLED}, defrag=${THP_DEFRAG}${THP_2M:+, 2M=${THP_2M}}"
+    fi
   elif [[ "$THP_DEFRAG" == "always" ]] || { [[ "$THP_ENABLED" == "madvise" ]] && [[ "$THP_DEFRAG" == "madvise" || "$THP_DEFRAG" == "defer+madvise" ]]; }; then
-    warn "Transparent hugepages enabled=${THP_ENABLED:-unknown}, defrag=${THP_DEFRAG:-unknown} can block parallel non-blocking MappedHost pre-faulting. Run 'flare doctor' for remediation (enabled=madvise, defrag=never)."
+    warn "Transparent hugepages enabled=${THP_ENABLED}, defrag=${THP_DEFRAG} can block parallel non-blocking MappedHost pre-faulting. Run 'flare doctor' for remediation (${THP_REM})."
   else
-    ok "Transparent hugepages: enabled=${THP_ENABLED:-unknown}, defrag=${THP_DEFRAG:-unknown}"
+    ok "Transparent hugepages: enabled=${THP_ENABLED}, defrag=${THP_DEFRAG}"
   fi
 fi
 

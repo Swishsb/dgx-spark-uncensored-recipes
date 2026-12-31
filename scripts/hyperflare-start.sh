@@ -37,9 +37,9 @@ elif [[ "$MODEL" == "glimmer" ]]; then
 fi
 
 case "$FLARE_MTP_ADAPTIVE_VERIFICATION" in
-  0|1) ;;
+  auto|1|on|0|off) ;;
   *)
-    echo "ERROR: Unknown FLARE_MTP_ADAPTIVE_VERIFICATION='$FLARE_MTP_ADAPTIVE_VERIFICATION' (expected 0 or 1)." >&2
+    echo "ERROR: Unknown FLARE_MTP_ADAPTIVE_VERIFICATION='$FLARE_MTP_ADAPTIVE_VERIFICATION' (expected auto, 1/on, or 0/off)." >&2
     exit 1
     ;;
 esac
@@ -91,9 +91,9 @@ fi
 if [[ -z "$PACKAGE" || ! -f "$PACKAGE" ]]; then
   echo "ERROR: No exported core recorded for MODEL=$MODEL ($MODE_CORE_RECORD)." >&2
   if [[ "$MODEL" == "nano" ]]; then
-    echo "Run: MODEL=nano FLARE_MODE=$FLARE_MODE ./scripts/hyperflare-export.sh" >&2
+    echo "Run: MODEL=nano FLARE_MODE=$FLARE_MODE ./scripts/hyperflare-export.sh  (include matching opt-in export env vars for key '$RECORD_KEY')" >&2
   else
-    echo "Run: MODEL=glimmer GLIMMER_KV_DTYPE=$GLIMMER_KV_DTYPE ./scripts/hyperflare-export.sh" >&2
+    echo "Run: MODEL=glimmer GLIMMER_KV_DTYPE=$GLIMMER_KV_DTYPE ./scripts/hyperflare-export.sh  (include matching opt-in export env vars for key '$RECORD_KEY')" >&2
   fi
   echo "(Or pass an explicit core path via FLARE_PACKAGE=/path/to/model.safetensors)" >&2
   exit 1
@@ -137,8 +137,10 @@ CMD=(
 if [[ -n "$FLARE_SERVE_MAX_CONCURRENCY" ]]; then
   CMD+=(--max-concurrency "$FLARE_SERVE_MAX_CONCURRENCY")
 fi
-if [[ "$FLARE_MTP_ADAPTIVE_VERIFICATION" == "1" ]]; then
+if [[ "$FLARE_MTP_ADAPTIVE_VERIFICATION" == "1" || "$FLARE_MTP_ADAPTIVE_VERIFICATION" == "on" ]]; then
   CMD+=(--mtp-adaptive-verification)
+elif [[ "$FLARE_MTP_ADAPTIVE_VERIFICATION" == "0" || "$FLARE_MTP_ADAPTIVE_VERIFICATION" == "off" ]]; then
+  CMD+=(--no-mtp-adaptive-verification)
 fi
 
 # Local development-signed cores require explicit publisher approval on unattended
