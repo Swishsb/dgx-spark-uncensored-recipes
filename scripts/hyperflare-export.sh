@@ -6,7 +6,7 @@
 #   OPT1  (default): 100% lossless target (native MXFP4/MXFP8/BF16, MTP k=5 [3..7], NVFP4 draft head, auto BF12 lm_head)
 #   OPT2a          : 8-bit MXFP8 GDP + untouched BF16 lm_head, MTP k=3                         -> 52.5-54 tok/s
 #   OPT3           : 8-bit MXFP8 GDP + untouched BF16 lm_head, MTP k=7                         -> 54-62 tok/s (78 peak)
-# After updating recipes, re-export / re-prepare this Mistral 5 core to pick up merged kernel changes (#746/#786/#847/#989/#630/#810).
+# After updating recipes, re-export / re-prepare this Mistral 5 core to pick up merged kernel changes (#746/#786/#847/#630/#810).
 # Optional 100% lossless flag: NANO_MOE_W2_COMPACT=e4m1 / --moe-w2-compact e4m1 (#746/#786, 6-bit bit-exact).
 # Optional LOSSY flag (not default): NANO_DENSE_QUANT=mxfp8 / --dense-quantization mxfp8 (#812).
 # Optional: FLARE_LANGUAGE_MODEL_ONLY=1, FLARE_PREFILL_CHUNK_SIZE=<tokens>.

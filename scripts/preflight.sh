@@ -185,7 +185,7 @@ if [[ -r /sys/kernel/mm/transparent_hugepage/enabled && -r /sys/kernel/mm/transp
   THP_ENABLED="$(sed -nE 's/.*\[([^]]+)\].*/\1/p' /sys/kernel/mm/transparent_hugepage/enabled | head -n1)"
   THP_DEFRAG="$(sed -nE 's/.*\[([^]]+)\].*/\1/p' /sys/kernel/mm/transparent_hugepage/defrag | head -n1)"
   if [[ "$THP_ENABLED" == "never" ]]; then
-    warn "Transparent hugepages disabled (enabled=never, defrag=${THP_DEFRAG:-unknown}); 4 KB page fragmentation can cut GB10 memory bandwidth. Run 'flare doctor' for /etc/tmpfiles.d/flare-thp.conf remediation (enabled=madvise, defrag=never)."
+    warn "Transparent hugepages disabled (enabled=never, defrag=${THP_DEFRAG:-unknown}); base-page fallback can cut mapped-host memory bandwidth. Run 'flare doctor' for /etc/tmpfiles.d/flare-thp.conf remediation (enabled=madvise, defrag=never)."
   elif [[ "$THP_DEFRAG" == "always" ]] || { [[ "$THP_ENABLED" == "madvise" ]] && [[ "$THP_DEFRAG" == "madvise" || "$THP_DEFRAG" == "defer+madvise" ]]; }; then
     warn "Transparent hugepages enabled=${THP_ENABLED:-unknown}, defrag=${THP_DEFRAG:-unknown} can block parallel non-blocking MappedHost pre-faulting. Run 'flare doctor' for remediation (enabled=madvise, defrag=never)."
   else
