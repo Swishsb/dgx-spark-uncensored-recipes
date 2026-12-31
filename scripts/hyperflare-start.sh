@@ -23,7 +23,7 @@ if [[ "$MODEL" == "nano" ]]; then
       exit 1
       ;;
   esac
-  RECORD_KEY="nano-${FLARE_MODE}"
+  RECORD_KEY="$(_flare_core_record_key_for nano)"
 elif [[ "$MODEL" == "glimmer" ]]; then
   case "$GLIMMER_KV_DTYPE" in
     fp8|bf16) ;;
@@ -33,7 +33,21 @@ elif [[ "$MODEL" == "glimmer" ]]; then
       ;;
   esac
   DEFAULT_K="$GLIMMER_FLARE_DRAFT_TOKENS"
-  RECORD_KEY="glimmer-${GLIMMER_KV_DTYPE}"
+  RECORD_KEY="$(_flare_core_record_key_for glimmer)"
+fi
+
+case "$FLARE_MTP_ADAPTIVE_VERIFICATION" in
+  auto|1|on|0|off) ;;
+  *)
+    echo "ERROR: Unknown FLARE_MTP_ADAPTIVE_VERIFICATION='$FLARE_MTP_ADAPTIVE_VERIFICATION' (expected auto, 1/on, or 0/off)." >&2
+    exit 1
+    ;;
+esac
+if [[ -n "$FLARE_SERVE_MAX_CONCURRENCY" ]]; then
+  if [[ ! "$FLARE_SERVE_MAX_CONCURRENCY" =~ ^[0-9]+$ ]] || (( FLARE_SERVE_MAX_CONCURRENCY < 1 )); then
+    echo "ERROR: Invalid FLARE_SERVE_MAX_CONCURRENCY='$FLARE_SERVE_MAX_CONCURRENCY' (expected integer >= 1)." >&2
+    exit 1
+  fi
 fi
 
 if ! systemctl --user show-environment >/dev/null 2>&1; then
@@ -77,9 +91,9 @@ fi
 if [[ -z "$PACKAGE" || ! -f "$PACKAGE" ]]; then
   echo "ERROR: No exported core recorded for MODEL=$MODEL ($MODE_CORE_RECORD)." >&2
   if [[ "$MODEL" == "nano" ]]; then
-    echo "Run: MODEL=nano FLARE_MODE=$FLARE_MODE ./scripts/hyperflare-export.sh" >&2
+    echo "Run: MODEL=nano FLARE_MODE=$FLARE_MODE ./scripts/hyperflare-export.sh  (include matching opt-in export env vars for key '$RECORD_KEY')" >&2
   else
-    echo "Run: MODEL=glimmer GLIMMER_KV_DTYPE=$GLIMMER_KV_DTYPE ./scripts/hyperflare-export.sh" >&2
+    echo "Run: MODEL=glimmer GLIMMER_KV_DTYPE=$GLIMMER_KV_DTYPE ./scripts/hyperflare-export.sh  (include matching opt-in export env vars for key '$RECORD_KEY')" >&2
   fi
   echo "(Or pass an explicit core path via FLARE_PACKAGE=/path/to/model.safetensors)" >&2
   exit 1
@@ -120,6 +134,14 @@ CMD=(
   --scheduler-policy "$FLARE_SCHEDULER_POLICY"
   --mtp-draft-tokens "$DRAFT_TOKENS"
 )
+if [[ -n "$FLARE_SERVE_MAX_CONCURRENCY" ]]; then
+  CMD+=(--max-concurrency "$FLARE_SERVE_MAX_CONCURRENCY")
+fi
+if [[ "$FLARE_MTP_ADAPTIVE_VERIFICATION" == "1" || "$FLARE_MTP_ADAPTIVE_VERIFICATION" == "on" ]]; then
+  CMD+=(--mtp-adaptive-verification)
+elif [[ "$FLARE_MTP_ADAPTIVE_VERIFICATION" == "0" || "$FLARE_MTP_ADAPTIVE_VERIFICATION" == "off" ]]; then
+  CMD+=(--no-mtp-adaptive-verification)
+fi
 
 # Local development-signed cores require explicit publisher approval on unattended
 # first use under systemd --user (no TTY). Derive the exact SHA-256 fingerprint
@@ -174,7 +196,7 @@ fi
 echo "Starting HyperFlare (${FLARE_SERVICE}.service)..."
 echo "  Model:   $MODEL ($RECORD_KEY) -> $SERVED_MODEL_NAME"
 echo "  Package: $PACKAGE"
-echo "  Config:  drafts=$DRAFT_TOKENS, mem=$FLARE_MEMORY_LIMIT"
+echo "  Config:  drafts=$DRAFT_TOKENS, mem=$FLARE_MEMORY_LIMIT, policy=$FLARE_SCHEDULER_POLICY, serve_concurrency=${FLARE_SERVE_MAX_CONCURRENCY:-auto}, adaptive_verify=$FLARE_MTP_ADAPTIVE_VERIFICATION"
 echo "  Listen:  http://${HOST}:${PORT}/v1"
 
 systemd-run --user --unit="$FLARE_SERVICE" --collect \

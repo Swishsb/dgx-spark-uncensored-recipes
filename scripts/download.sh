@@ -53,7 +53,7 @@ download_nano() {
 }
 
 download_glimmer() {
-  mkdir -p "$GLIMMER_MODEL_DIR" "$GLIMMER_MODEL_DIR/assistant"
+  mkdir -p "$GLIMMER_MODEL_DIR" "$GLIMMER_ASSISTANT_DIR"
   echo "=== Downloading Muse Glimmer 1.5 30B QAT NVFP4 Abliterated (~17.4 GB) ==="
   echo "  Repo: $GLIMMER_HF_REPO -> $GLIMMER_MODEL_DIR"
   echo "  Note: Excluding oblique-ablation.safetensors (low-rank metadata; edit is baked into shard 1)."
@@ -69,15 +69,19 @@ download_glimmer() {
 
   rm -f "$GLIMMER_MODEL_DIR/oblique-ablation.safetensors"
 
-  echo "=== Downloading paired 5-layer DFlash-2 Assistant (~1.9 GB) ==="
-  echo "  Repo: $GLIMMER_ASSISTANT_REPO -> $GLIMMER_MODEL_DIR/assistant"
+  local asst_size="~1.9 GB"
+  if [[ "$GLIMMER_ASSISTANT_REPO" == "meta-models/Muse-Glimmer-1.5-30B-assistant" ]]; then
+    asst_size="~5.5 GB BF16"
+  fi
+  echo "=== Downloading paired 5-layer DFlash-2 Assistant (${asst_size}) ==="
+  echo "  Repo: $GLIMMER_ASSISTANT_REPO -> $GLIMMER_ASSISTANT_DIR"
   local asst_rev_args=()
   if [[ -n "$GLIMMER_ASSISTANT_REVISION" ]]; then
     asst_rev_args=(--revision "$GLIMMER_ASSISTANT_REVISION")
   fi
   _hf_download "$GLIMMER_ASSISTANT_REPO" \
     ${asst_rev_args[@]+"${asst_rev_args[@]}"} \
-    --local-dir "$GLIMMER_MODEL_DIR/assistant"
+    --local-dir "$GLIMMER_ASSISTANT_DIR"
 
   local required_model=(
     "config.json"
@@ -101,12 +105,12 @@ download_glimmer() {
     "model.safetensors"
   )
   for f in "${required_draft[@]}"; do
-    if [[ ! -s "$GLIMMER_MODEL_DIR/assistant/$f" ]]; then
-      echo "ERROR: Missing or empty required DFlash-2 assistant file: $GLIMMER_MODEL_DIR/assistant/$f" >&2
+    if [[ ! -s "$GLIMMER_ASSISTANT_DIR/$f" ]]; then
+      echo "ERROR: Missing or empty required DFlash-2 assistant file: $GLIMMER_ASSISTANT_DIR/$f" >&2
       exit 1
     fi
   done
-  echo "[OK] Muse Glimmer 1.5 NVFP4 + DFlash-2 assistant verified in $GLIMMER_MODEL_DIR."
+  echo "[OK] Muse Glimmer 1.5 NVFP4 + DFlash-2 assistant verified in $GLIMMER_MODEL_DIR (assistant: $GLIMMER_ASSISTANT_DIR)."
 }
 
 case "$MODEL" in

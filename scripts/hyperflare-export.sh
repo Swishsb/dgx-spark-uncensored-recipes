@@ -6,13 +6,16 @@
 #   OPT1  (default): 100% lossless target (native MXFP4/MXFP8/BF16, MTP k=5 [3..7], NVFP4 draft head, auto BF12 lm_head)
 #   OPT2a          : 8-bit MXFP8 GDP + untouched BF16 lm_head, MTP k=3                         -> 52.5-54 tok/s
 #   OPT3           : 8-bit MXFP8 GDP + untouched BF16 lm_head, MTP k=7                         -> 54-62 tok/s (78 peak)
-# After updating recipes, re-export / re-prepare this Mistral 5 core to pick up merged #631.
-# Optional LOSSY flag (not default): --dense-quantization mxfp8 (#812) for BF16 dense projections.
+# After updating recipes, re-export / re-prepare this Mistral 5 core to pick up merged kernel changes (#746/flashinfer#786, flashinfer#847, #630, #810).
+# Optional 100% lossless flag: NANO_MOE_W2_COMPACT=e4m1 / --moe-w2-compact e4m1 (#746/flashinfer#786, 6-bit bit-exact).
+# Optional LOSSY flag (not default): NANO_DENSE_QUANT=mxfp8 / --dense-quantization mxfp8 (#812).
+# Optional: FLARE_LANGUAGE_MODEL_ONLY=1, FLARE_PREFILL_CHUNK_SIZE=<tokens>.
 #
 # For MODEL=glimmer (GLIMMER_KV_DTYPE=fp8|bf16):
 #   Official #588 muse_glimmer recipe: QAT ModelOpt NVFP4 + 50L Vision + 5-layer DFlash-2 (default 11 drafts, max 15)
-#   Optional draft-only flags (not default; verified output stays lossless):
-#     --draft-head-quantization nvfp4 (#805), --draft-body-quantization nvfp4 (#807)
+#   Optional draft-only flag (not default; verified output stays lossless):
+#     GLIMMER_DRAFT_BODY_QUANT=nvfp4 (#807, works with NVFP4-assistant or BF16 meta-models/Muse-Glimmer-1.5-30B-assistant)
+#   Note: GLIMMER_DRAFT_HEAD_QUANT=nvfp4 (#805) is only for FP8/BF16-lm_head checkpoints (satellitedown/Meta NVFP4 lm_head is already W4A16_NVFP4).
 set -euo pipefail
 
 # shellcheck source=common.sh
@@ -22,6 +25,75 @@ if [[ "$MODEL" == "all" ]]; then
   echo "ERROR: Export one model at a time: MODEL=nano ./scripts/hyperflare-export.sh  or  MODEL=glimmer ./scripts/hyperflare-export.sh" >&2
   exit 1
 fi
+
+case "$FLARE_AUTOTUNE_EFFORT" in
+  off|default|audit) ;;
+  *)
+    echo "ERROR: Unknown FLARE_AUTOTUNE_EFFORT='$FLARE_AUTOTUNE_EFFORT' (expected off, default, or audit)." >&2
+    exit 1
+    ;;
+esac
+
+case "$FLARE_LANGUAGE_MODEL_ONLY" in
+  0|1) ;;
+  *)
+    echo "ERROR: Unknown FLARE_LANGUAGE_MODEL_ONLY='$FLARE_LANGUAGE_MODEL_ONLY' (expected 0 or 1)." >&2
+    exit 1
+    ;;
+esac
+
+if [[ -n "$FLARE_PREFILL_CHUNK_SIZE" ]]; then
+  if [[ ! "$FLARE_PREFILL_CHUNK_SIZE" =~ ^[0-9]+$ ]] || (( FLARE_PREFILL_CHUNK_SIZE < 256 )); then
+    echo "ERROR: Invalid FLARE_PREFILL_CHUNK_SIZE='$FLARE_PREFILL_CHUNK_SIZE' (expected integer >= 256)." >&2
+    exit 1
+  fi
+fi
+
+case "$NANO_MOE_W2_COMPACT" in
+  ""|e4m1) ;;
+  auto|e3m1)
+    echo "ERROR: NANO_MOE_W2_COMPACT='$NANO_MOE_W2_COMPACT' is LOSSY 5-bit on Nano (auto selects e3m1 on all 29 Nano MoE layers)." >&2
+    echo "       Use NANO_MOE_W2_COMPACT=e4m1 for 6-bit bit-exact lossless compact-sparse MoE (#746/#786)." >&2
+    exit 1
+    ;;
+  *)
+    echo "ERROR: Unknown NANO_MOE_W2_COMPACT='$NANO_MOE_W2_COMPACT' (expected empty or e4m1)." >&2
+    exit 1
+    ;;
+esac
+
+case "$NANO_DENSE_QUANT" in
+  ""|mxfp8) ;;
+  *)
+    echo "ERROR: Unknown NANO_DENSE_QUANT='$NANO_DENSE_QUANT' (expected empty or mxfp8)." >&2
+    exit 1
+    ;;
+esac
+
+case "$GLIMMER_DRAFT_HEAD_QUANT" in
+  ""|nvfp4|mxfp8) ;;
+  *)
+    echo "ERROR: Unknown GLIMMER_DRAFT_HEAD_QUANT='$GLIMMER_DRAFT_HEAD_QUANT' (expected empty, nvfp4, or mxfp8)." >&2
+    exit 1
+    ;;
+esac
+
+case "$GLIMMER_DRAFT_BODY_QUANT" in
+  ""|nvfp4) ;;
+  *)
+    echo "ERROR: Unknown GLIMMER_DRAFT_BODY_QUANT='$GLIMMER_DRAFT_BODY_QUANT' (expected empty or nvfp4)." >&2
+    exit 1
+    ;;
+esac
+
+_require_export_flag() {
+  local help_text="$1" flag="$2" env_name="$3"
+  if ! printf '%s\n' "$help_text" | grep -Fq -- "$flag"; then
+    echo "ERROR: $env_name requested $flag, but installed hyperflare-recipes does not support it." >&2
+    echo "Update to latest upstream main with: ./scripts/hyperflare-build.sh" >&2
+    exit 1
+  fi
+}
 
 IGNITION_BIN="$FLARE_ROOT/recipes/.venv/bin/ignition"
 if [[ ! -x "$IGNITION_BIN" ]]; then
@@ -33,14 +105,6 @@ if ! systemctl --user show-environment >/dev/null 2>&1; then
   echo "ERROR: systemd --user session is not reachable (check XDG_RUNTIME_DIR / DBus over SSH)." >&2
   exit 1
 fi
-
-case "$FLARE_AUTOTUNE_EFFORT" in
-  off|default|audit) ;;
-  *)
-    echo "ERROR: Unknown FLARE_AUTOTUNE_EFFORT='$FLARE_AUTOTUNE_EFFORT' (expected off, default, or audit)." >&2
-    exit 1
-    ;;
-esac
 
 mkdir -p "$FLARE_ROOT"
 
@@ -92,9 +156,9 @@ if [[ "$MODEL" == "nano" ]]; then
       ;;
   esac
 
-  # Probe installed mistral5 recipe CLI flags for forward-compatible lossless speedups (#552, #638).
+  # Probe installed mistral5 recipe CLI flags for forward-compatible lossless speedups (#552, #638, #746).
   NANO_HELP=""
-  if [[ "$FLARE_LM_HEAD_QUANT" != "off" || "$FLARE_EXPERT_SCALE_COMPRESSION" != "off" ]]; then
+  if [[ "$FLARE_LM_HEAD_QUANT" != "off" || "$FLARE_EXPERT_SCALE_COMPRESSION" != "off" || -n "$NANO_MOE_W2_COMPACT" ]]; then
     NANO_HELP="$("$IGNITION_BIN" export nemochonk-nano --help 2>&1 || true)"
   fi
 
@@ -121,7 +185,15 @@ if [[ "$MODEL" == "nano" ]]; then
 
   SCALE_COMP_FLAG=()
   SCALE_COMP_LABEL="native"
-  if [[ "$FLARE_EXPERT_SCALE_COMPRESSION" == "auto" ]]; then
+  W2_COMPACT_FLAG=()
+  if [[ -n "$NANO_MOE_W2_COMPACT" ]]; then
+    _require_export_flag "$NANO_HELP" "--moe-w2-compact" "NANO_MOE_W2_COMPACT"
+    if [[ "$FLARE_EXPERT_SCALE_COMPRESSION" == "csf" || "$FLARE_EXPERT_SCALE_COMPRESSION" == "native" ]]; then
+      echo "[INFO] NANO_MOE_W2_COMPACT=${NANO_MOE_W2_COMPACT} supersedes FLARE_EXPERT_SCALE_COMPRESSION=${FLARE_EXPERT_SCALE_COMPRESSION} (omitting --expert-scale-compression)."
+    fi
+    W2_COMPACT_FLAG=(--moe-w2-compact "$NANO_MOE_W2_COMPACT")
+    SCALE_COMP_LABEL="w2-compact-${NANO_MOE_W2_COMPACT} (bit-exact lossless)"
+  elif [[ "$FLARE_EXPERT_SCALE_COMPRESSION" == "auto" ]]; then
     if printf '%s\n' "$NANO_HELP" | grep -q -- "--expert-scale-compression"; then
       SCALE_COMP_FLAG=(--expert-scale-compression csf)
       SCALE_COMP_LABEL="csf (lossless)"
@@ -152,13 +224,14 @@ if [[ "$MODEL" == "nano" ]]; then
     ln -s consolidated.safetensors.index.json "$STAGE_DIR/model.safetensors.index.json"
   fi
 
+  PREFILL_CHUNK="${FLARE_PREFILL_CHUNK_SIZE:-4096}"
   EXPORT_ARGS=(
     "$IGNITION_BIN" export "$STAGE_DIR"
     --repo-id "$NANO_HF_REPO"
     --gpus 0
     --max-concurrency "$FLARE_MAX_CONCURRENCY"
     --image-concurrency "$FLARE_IMAGE_CONCURRENCY"
-    --prefill-chunk-size 4096
+    --prefill-chunk-size "$PREFILL_CHUNK"
     --mtp-draft-tokens "$DRAFT_TOKENS"
     --speculative-token-capacity 64
     --autotune-effort "$FLARE_AUTOTUNE_EFFORT"
@@ -176,10 +249,28 @@ if [[ "$MODEL" == "nano" ]]; then
   if (( ${#SCALE_COMP_FLAG[@]} > 0 )); then
     EXPORT_ARGS+=("${SCALE_COMP_FLAG[@]}")
   fi
+  if (( ${#W2_COMPACT_FLAG[@]} > 0 )); then
+    EXPORT_ARGS+=("${W2_COMPACT_FLAG[@]}")
+  fi
+  if [[ "$NANO_DENSE_QUANT" == "mxfp8" ]]; then
+    if [[ -z "$NANO_HELP" ]]; then
+      NANO_HELP="$("$IGNITION_BIN" export nemochonk-nano --help 2>&1 || true)"
+    fi
+    _require_export_flag "$NANO_HELP" "--dense-quantization" "NANO_DENSE_QUANT"
+    EXPORT_ARGS+=(--dense-quantization mxfp8)
+    echo "[WARN] NANO_DENSE_QUANT=mxfp8 is LOSSY (#812). Default OPT1 remains checkpoint-precision dense weights."
+  fi
+  if [[ "$FLARE_LANGUAGE_MODEL_ONLY" == "1" ]]; then
+    if [[ -z "$NANO_HELP" ]]; then
+      NANO_HELP="$("$IGNITION_BIN" export nemochonk-nano --help 2>&1 || true)"
+    fi
+    _require_export_flag "$NANO_HELP" "--language-model-only" "FLARE_LANGUAGE_MODEL_ONLY"
+    EXPORT_ARGS+=(--language-model-only)
+  fi
 
-  RECORD_KEY="nano-${FLARE_MODE}"
+  RECORD_KEY="$(_flare_core_record_key_for nano)"
   RECORDED_DRAFT_TOKENS="$DRAFT_TOKENS"
-  echo "=== Exporting HyperFlare core (MODEL=nano, FLARE_MODE=$FLARE_MODE, GDP=$GDP_QUANT, lm_head=$LM_HEAD_LABEL, scales=$SCALE_COMP_LABEL, MTP k=$DRAFT_TOKENS, draft_head=$DRAFT_HEAD_QUANT, autotune=$FLARE_AUTOTUNE_EFFORT) ==="
+  echo "=== Exporting HyperFlare core (MODEL=nano, FLARE_MODE=$FLARE_MODE, GDP=$GDP_QUANT, dense=${NANO_DENSE_QUANT:-checkpoint}, lm_head=$LM_HEAD_LABEL, scales=$SCALE_COMP_LABEL, MTP k=$DRAFT_TOKENS, draft_head=$DRAFT_HEAD_QUANT, prefill_chunk=$PREFILL_CHUNK, text_only=$FLARE_LANGUAGE_MODEL_ONLY, autotune=$FLARE_AUTOTUNE_EFFORT) ==="
 
 elif [[ "$MODEL" == "glimmer" ]]; then
   if [[ ! -f "$GLIMMER_MODEL_DIR/config.json" || ! -f "$GLIMMER_MODEL_DIR/model.safetensors.index.json" ]]; then
@@ -197,29 +288,60 @@ elif [[ "$MODEL" == "glimmer" ]]; then
   DRAFT_TOKENS="${MTP_DRAFT_TOKENS:-$GLIMMER_FLARE_DRAFT_TOKENS}"
 
   if (( DRAFT_TOKENS > 0 )); then
-    if [[ ! -s "$GLIMMER_MODEL_DIR/assistant/config.json" || ! -s "$GLIMMER_MODEL_DIR/assistant/model.safetensors" ]]; then
-      echo "ERROR: DFlash-2 assistant not found in $GLIMMER_MODEL_DIR/assistant. Run MODEL=glimmer ./scripts/download.sh first." >&2
+    if [[ ! -s "$GLIMMER_ASSISTANT_DIR/config.json" || ! -s "$GLIMMER_ASSISTANT_DIR/model.safetensors" ]]; then
+      echo "ERROR: DFlash-2 assistant not found in $GLIMMER_ASSISTANT_DIR." >&2
+      echo "Run: MODEL=glimmer GLIMMER_ASSISTANT_REPO=$GLIMMER_ASSISTANT_REPO ./scripts/download.sh" >&2
       exit 1
     fi
   fi
 
-  # Clean symlinked staging dir (includes co-located assistant/ for DFlash-2, excludes oblique-ablation.safetensors).
+  if [[ -n "$GLIMMER_DRAFT_HEAD_QUANT" ]]; then
+    LM_HEAD_ALGO="$(python3 -c '
+import json, sys
+cfg = json.load(open(sys.argv[1]))
+ql = (cfg.get("quantization_config") or {}).get("quantized_layers") or {}
+entry = ql.get("lm_head")
+if isinstance(entry, dict):
+    print(entry.get("quant_algo") or "QUANTIZED")
+elif entry is not None:
+    print("QUANTIZED")
+else:
+    print("")
+' "$GLIMMER_MODEL_DIR/config.json" 2>/dev/null || true)"
+    if [[ "$GLIMMER_DRAFT_HEAD_QUANT" == "nvfp4" && ( "$LM_HEAD_ALGO" == "W4A16_NVFP4" || "$LM_HEAD_ALGO" == "NVFP4" ) ]]; then
+      echo "ERROR: GLIMMER_DRAFT_HEAD_QUANT=nvfp4 (#805) is redundant and rejected by upstream hyperflare-recipes when the checkpoint lm_head is already ${LM_HEAD_ALGO} (such as satellitedown/Muse-Glimmer-1.5-30B-NVFP4-Abliterated)." >&2
+      echo "       Use GLIMMER_DRAFT_BODY_QUANT=nvfp4 (#807) instead, or reserve GLIMMER_DRAFT_HEAD_QUANT=nvfp4 for FP8/BF16-lm_head checkpoints." >&2
+      exit 1
+    fi
+    if [[ "$GLIMMER_DRAFT_HEAD_QUANT" == "mxfp8" && -n "$LM_HEAD_ALGO" ]]; then
+      echo "ERROR: GLIMMER_DRAFT_HEAD_QUANT=mxfp8 (#805) requires an unquantized BF16 lm_head, but this checkpoint lm_head is ${LM_HEAD_ALGO}." >&2
+      echo "       Use GLIMMER_DRAFT_BODY_QUANT=nvfp4 (#807) instead." >&2
+      exit 1
+    fi
+  fi
+
+  # Clean symlinked staging dir (links selected GLIMMER_ASSISTANT_DIR as assistant/, excludes oblique-ablation.safetensors).
   STAGE_DIR="$FLARE_ROOT/model-stage-glimmer"
   rm -rf "$STAGE_DIR"
   mkdir -p "$STAGE_DIR"
   for item in "$GLIMMER_MODEL_DIR"/*; do
     base="$(basename "$item")"
     [[ "$base" == "oblique-ablation.safetensors" ]] && continue
+    [[ "$base" == "assistant" || "$base" == assistant-* ]] && continue
     ln -s "$item" "$STAGE_DIR/$base"
   done
+  if (( DRAFT_TOKENS > 0 )); then
+    ln -s "$GLIMMER_ASSISTANT_DIR" "$STAGE_DIR/assistant"
+  fi
 
+  PREFILL_CHUNK="${FLARE_PREFILL_CHUNK_SIZE:-2048}"
   EXPORT_ARGS=(
     "$IGNITION_BIN" export "$STAGE_DIR"
     --repo-id "$GLIMMER_HF_REPO"
     --gpus 0
     --max-concurrency "$FLARE_MAX_CONCURRENCY"
     --image-concurrency "$FLARE_IMAGE_CONCURRENCY"
-    --prefill-chunk-size 2048
+    --prefill-chunk-size "$PREFILL_CHUNK"
     --kv-cache-dtype "$GLIMMER_KV_DTYPE"
     --mtp-draft-tokens "$DRAFT_TOKENS"
     --speculative-token-capacity 64
@@ -227,9 +349,29 @@ elif [[ "$MODEL" == "glimmer" ]]; then
     --verbose
   )
 
-  RECORD_KEY="glimmer-${GLIMMER_KV_DTYPE}"
+  GLIMMER_HELP=""
+  if [[ -n "$GLIMMER_DRAFT_HEAD_QUANT" || -n "$GLIMMER_DRAFT_BODY_QUANT" || "$FLARE_LANGUAGE_MODEL_ONLY" == "1" ]]; then
+    GLIMMER_HELP="$("$IGNITION_BIN" export muse-glimmer-1.5-30b-nvfp4 --help 2>&1 || true)"
+    if [[ -z "$GLIMMER_HELP" ]] || ! printf '%s\n' "$GLIMMER_HELP" | grep -qE -- '--mtp-draft-tokens|--kv-cache-dtype'; then
+      GLIMMER_HELP="$("$IGNITION_BIN" export "$STAGE_DIR" --help 2>&1 || true)"
+    fi
+  fi
+  if [[ -n "$GLIMMER_DRAFT_HEAD_QUANT" ]]; then
+    _require_export_flag "$GLIMMER_HELP" "--draft-head-quantization" "GLIMMER_DRAFT_HEAD_QUANT"
+    EXPORT_ARGS+=(--draft-head-quantization "$GLIMMER_DRAFT_HEAD_QUANT")
+  fi
+  if [[ -n "$GLIMMER_DRAFT_BODY_QUANT" ]]; then
+    _require_export_flag "$GLIMMER_HELP" "--draft-body-quantization" "GLIMMER_DRAFT_BODY_QUANT"
+    EXPORT_ARGS+=(--draft-body-quantization "$GLIMMER_DRAFT_BODY_QUANT")
+  fi
+  if [[ "$FLARE_LANGUAGE_MODEL_ONLY" == "1" ]]; then
+    _require_export_flag "$GLIMMER_HELP" "--language-model-only" "FLARE_LANGUAGE_MODEL_ONLY"
+    EXPORT_ARGS+=(--language-model-only)
+  fi
+
+  RECORD_KEY="$(_flare_core_record_key_for glimmer)"
   RECORDED_DRAFT_TOKENS="$DRAFT_TOKENS"
-  echo "=== Exporting HyperFlare core (MODEL=glimmer, KV=$GLIMMER_KV_DTYPE, DFlash-2 drafts=$DRAFT_TOKENS, Vision=50L, autotune=$FLARE_AUTOTUNE_EFFORT) ==="
+  echo "=== Exporting HyperFlare core (MODEL=glimmer, KV=$GLIMMER_KV_DTYPE, DFlash-2 drafts=$DRAFT_TOKENS, assistant=$(basename "$GLIMMER_ASSISTANT_DIR"), draft_head=${GLIMMER_DRAFT_HEAD_QUANT:-checkpoint}, draft_body=${GLIMMER_DRAFT_BODY_QUANT:-checkpoint}, prefill_chunk=$PREFILL_CHUNK, text_only=$FLARE_LANGUAGE_MODEL_ONLY, Vision=$([[ "$FLARE_LANGUAGE_MODEL_ONLY" == "1" ]] && echo off || echo 50L), autotune=$FLARE_AUTOTUNE_EFFORT) ==="
 fi
 
 if [[ "$FLARE_LOCK_GPU_CLOCKS" == "1" ]]; then
