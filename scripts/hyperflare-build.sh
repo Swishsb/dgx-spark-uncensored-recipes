@@ -18,7 +18,11 @@ if (( ${#MISSING_TOOLS[@]} > 0 )); then
   exit 1
 fi
 
-CARGO_VER="$(cargo --version 2>/dev/null | awk '{print $2}')"
+CARGO_VER="$((cargo --version 2>/dev/null || true) | awk '{print $2}')"
+if [[ -z "$CARGO_VER" ]]; then
+  echo "ERROR: Could not determine cargo version ('cargo --version' failed)." >&2
+  exit 1
+fi
 CARGO_MAJOR="${CARGO_VER%%.*}"
 CARGO_MINOR="${CARGO_VER#*.}"; CARGO_MINOR="${CARGO_MINOR%%.*}"
 if [[ "$CARGO_MAJOR" =~ ^[0-9]+$ && "$CARGO_MINOR" =~ ^[0-9]+$ ]] && (( CARGO_MAJOR < 1 || (CARGO_MAJOR == 1 && CARGO_MINOR < 88) )); then
@@ -32,15 +36,54 @@ if ! pkg-config --exists openssl liburing 2>/dev/null; then
   echo "      If the build fails, run: sudo apt-get install -y libssl-dev python3-dev liburing-dev" >&2
 fi
 
-NVCC_REL="$(nvcc --version 2>/dev/null | sed -nE 's/.*release ([0-9]+)\.([0-9]+).*/\1.\2/p' | head -n1)"
-if [[ -n "$NVCC_REL" ]]; then
-  NVCC_MAJ="${NVCC_REL%%.*}"
-  NVCC_MIN="${NVCC_REL##*.}"
-  if (( NVCC_MAJ < 13 || (NVCC_MAJ == 13 && NVCC_MIN < 2) )); then
-    echo "ERROR: CUDA toolkit nvcc ${NVCC_REL} detected, but NVIDIA HyperFlare requires CUDA 13.2+ (install cuda-toolkit-13-2)." >&2
-    exit 1
-  fi
+NVCC_REL="$((nvcc --version 2>/dev/null || true) | sed -nE 's/.*release ([0-9]+)\.([0-9]+).*/\1.\2/p' | head -n1)"
+if [[ -z "$NVCC_REL" ]]; then
+  echo "ERROR: Could not determine CUDA toolkit version ('nvcc --version' failed or returned unexpected output)." >&2
+  exit 1
 fi
+NVCC_MAJ="${NVCC_REL%%.*}"
+NVCC_MIN="${NVCC_REL##*.}"
+if (( NVCC_MAJ < 13 || (NVCC_MAJ == 13 && NVCC_MIN < 2) )); then
+  echo "ERROR: CUDA toolkit nvcc ${NVCC_REL} detected, but NVIDIA HyperFlare requires CUDA 13.2+ (install cuda-toolkit-13-2)." >&2
+  exit 1
+fi
+
+case "$FLARE_LTO" in
+  thin|fat) ;;
+  *)
+    echo "ERROR: Invalid FLARE_LTO='$FLARE_LTO' (expected thin or fat)." >&2
+    exit 1
+    ;;
+esac
+case "$FLARE_SKIP_FLASHINFER_UPGRADE" in
+  0|1) ;;
+  *)
+    echo "ERROR: Invalid FLARE_SKIP_FLASHINFER_UPGRADE='$FLARE_SKIP_FLASHINFER_UPGRADE' (expected 0 or 1)." >&2
+    exit 1
+    ;;
+esac
+
+_trim_ws() {
+  local s="$1"
+  s="${s#"${s%%[![:space:]]*}"}"
+  s="${s%"${s##*[![:space:]]}"}"
+  printf '%s' "$s"
+}
+_trim_pr_list() {
+  local raw="$1" out="" tok=""
+  local -a items=()
+  IFS=', ' read -r -a items <<< "$raw"
+  for tok in ${items[@]+"${items[@]}"}; do
+    tok="$(_trim_ws "$tok")"
+    [[ -n "$tok" ]] || continue
+    out="${out:+${out} }${tok}"
+  done
+  printf '%s' "$out"
+}
+HYPERFLARE_PR_NUMBERS="$(_trim_pr_list "$HYPERFLARE_PR_NUMBERS")"
+RECIPES_PR_NUMBERS="$(_trim_pr_list "$RECIPES_PR_NUMBERS")"
+FLASHINFER_REF="$(_trim_ws "$FLASHINFER_REF")"
+FLASHINFER_PR_NUMBERS="$(_trim_pr_list "$FLASHINFER_PR_NUMBERS")"
 
 mkdir -p "$FLARE_ROOT"
 cd "$FLARE_ROOT"
@@ -201,11 +244,21 @@ CARGO_ARTIFACTS_JSON="$FLARE_ROOT/.cargo-build-artifacts.jsonl"
 trap 'rm -f "$CARGO_ARTIFACTS_JSON"' EXIT
 (
   cd "$FLARE_ROOT/hyperflare/flare-cli"
+  # Native C/C++ flags optimize selene/native/kv_codec/cpu.cpp (CPU ZKV1) and turbojpeg (vision decode) for ARMv9.2/X925.
+  if [[ -n "$FLARE_CFLAGS" ]]; then export CFLAGS="$FLARE_CFLAGS"; else unset CFLAGS; fi
+  if [[ -n "$FLARE_CXXFLAGS" ]]; then export CXXFLAGS="$FLARE_CXXFLAGS"; else unset CXXFLAGS; fi
+  unset CARGO_PROFILE_DIST_LTO CARGO_PROFILE_RELEASE_LTO
+  if [[ "$FLARE_LTO" == "fat" && "$CARGO_PROFILE_DIR" == "dist" ]]; then
+    export CARGO_PROFILE_DIST_LTO="fat"
+  elif [[ "$FLARE_LTO" == "fat" ]]; then
+    export CARGO_PROFILE_RELEASE_LTO="fat"
+  fi
   if [[ -n "$FLARE_RUSTFLAGS" ]]; then
-    echo "  -> Building flare with ${CARGO_PROFILE_ARGS[*]} (RUSTFLAGS='${FLARE_RUSTFLAGS}')"
+    echo "  -> Building flare with ${CARGO_PROFILE_ARGS[*]} (LTO=${FLARE_LTO}, RUSTFLAGS='${FLARE_RUSTFLAGS}', CFLAGS='${FLARE_CFLAGS}', CXXFLAGS='${FLARE_CXXFLAGS}')"
     RUSTFLAGS="$FLARE_RUSTFLAGS" cargo build --locked "${CARGO_PROFILE_ARGS[@]}" --message-format=json-render-diagnostics > "$CARGO_ARTIFACTS_JSON"
   else
-    echo "  -> Building flare with ${CARGO_PROFILE_ARGS[*]}"
+    unset RUSTFLAGS
+    echo "  -> Building flare with ${CARGO_PROFILE_ARGS[*]} (LTO=${FLARE_LTO}, CFLAGS='${FLARE_CFLAGS}', CXXFLAGS='${FLARE_CXXFLAGS}')"
     cargo build --locked "${CARGO_PROFILE_ARGS[@]}" --message-format=json-render-diagnostics > "$CARGO_ARTIFACTS_JSON"
   fi
 )
@@ -256,34 +309,76 @@ fi
 _checkout_ref "$FLARE_ROOT/recipes" "$RECIPES_REF"
 _merge_upstream_prs "$FLARE_ROOT/recipes" "local-inference-lab/hyperflare-recipes" "RECIPES_PR_NUMBERS" "$RECIPES_PR_NUMBERS"
 
+USE_LOCAL_FLASHINFER=0
+if [[ -n "$FLASHINFER_REF" || -n "$FLASHINFER_PR_NUMBERS" ]]; then
+  USE_LOCAL_FLASHINFER=1
+  FI_REF="${FLASHINFER_REF:-main}"
+  echo "=== 2b. Clone/update local-inference-lab/flashinfer (${FI_REF}) ==="
+  if [[ ! -d "$FLARE_ROOT/flashinfer" ]]; then
+    git clone https://github.com/local-inference-lab/flashinfer.git "$FLARE_ROOT/flashinfer"
+  fi
+  _checkout_ref "$FLARE_ROOT/flashinfer" "$FI_REF"
+  _merge_upstream_prs "$FLARE_ROOT/flashinfer" "local-inference-lab/flashinfer" "FLASHINFER_PR_NUMBERS" "$FLASHINFER_PR_NUMBERS"
+fi
+
+USE_LOCAL_FLARE=0
+if [[ "$HYPERFLARE_REF" != "main" || -n "$HYPERFLARE_PR_NUMBERS" ]]; then
+  USE_LOCAL_FLARE=1
+fi
+
 (
   cd "$FLARE_ROOT/recipes"
   # Match upstream scripts/dev_env.py build env so flashinfer-python builds cleanly without pip isolation issues.
   export BUILD_NVEP=0
   export FLASHINFER_BUILD_NO_PIP=1
-  if [[ "$HYPERFLARE_REF" == "main" && "$RECIPES_REF" == "main" ]]; then
-    if [[ -x .venv/bin/python && -f scripts/dev_env.py ]]; then
-      if [[ -n "$HYPERFLARE_PR_NUMBERS" ]]; then
-        # Upgrade flashinfer only so we don't compile upstream flare-heliopause twice before linking local PRs below.
-        .venv/bin/python scripts/dev_env.py upgrade --flashinfer
+  if [[ -n "$FLARE_RUSTFLAGS" ]]; then export RUSTFLAGS="$FLARE_RUSTFLAGS"; else unset RUSTFLAGS; fi
+  if [[ -n "$FLARE_CFLAGS" ]]; then export CFLAGS="$FLARE_CFLAGS"; else unset CFLAGS; fi
+  if [[ -n "$FLARE_CXXFLAGS" ]]; then export CXXFLAGS="$FLARE_CXXFLAGS"; else unset CXXFLAGS; fi
+
+  # Use .venv/bin/python when present, else host python3 so fresh builds on RECIPES_REF=main
+  # apply the exact same dev_env.py upgrade policy in a single uv sync pass (fixing stale flashinfer-python).
+  DEVENV_PY=""
+  if [[ -x .venv/bin/python ]]; then
+    DEVENV_PY=".venv/bin/python"
+  elif command -v python3 >/dev/null 2>&1; then
+    DEVENV_PY="python3"
+  fi
+
+  if [[ -n "$DEVENV_PY" && -f scripts/dev_env.py && "$RECIPES_REF" == "main" ]]; then
+    if (( USE_LOCAL_FLARE == 0 && USE_LOCAL_FLASHINFER == 0 )); then
+      if (( FLARE_SKIP_FLASHINFER_UPGRADE == 1 )); then
+        "$DEVENV_PY" scripts/dev_env.py upgrade --flare
       else
-        .venv/bin/python scripts/dev_env.py upgrade
+        "$DEVENV_PY" scripts/dev_env.py upgrade
       fi
+    elif (( USE_LOCAL_FLARE == 1 && USE_LOCAL_FLASHINFER == 0 )); then
+      if (( FLARE_SKIP_FLASHINFER_UPGRADE == 1 )); then
+        uv sync --extra test
+      else
+        "$DEVENV_PY" scripts/dev_env.py upgrade --flashinfer
+      fi
+    elif (( USE_LOCAL_FLARE == 0 && USE_LOCAL_FLASHINFER == 1 )); then
+      "$DEVENV_PY" scripts/dev_env.py upgrade --flare
     else
       uv sync --extra test
     fi
   else
-    # Honor pinned RECIPES_REF lockfile.
     uv sync --extra test
   fi
-  # When HYPERFLARE_REF is pinned or local HYPERFLARE_PR_NUMBERS were merged (e.g. #1302 --no-gpu-kv-codec),
-  # link ignition + flare-heliopause from the local hyperflare checkout into the recipes venv.
-  if [[ "$HYPERFLARE_REF" != "main" || -n "$HYPERFLARE_PR_NUMBERS" ]]; then
+
+  if (( USE_LOCAL_FLARE == 1 || USE_LOCAL_FLASHINFER == 1 )); then
     if [[ ! -x .venv/bin/python || ! -f scripts/dev_env.py ]]; then
-      echo "ERROR: Cannot link local hyperflare checkout ($FLARE_ROOT/hyperflare): .venv/bin/python or scripts/dev_env.py is missing." >&2
+      echo "ERROR: Cannot link local hyperflare/flashinfer checkout: .venv/bin/python or scripts/dev_env.py is missing." >&2
       exit 1
     fi
-    .venv/bin/python scripts/dev_env.py link --no-sync --flare "$FLARE_ROOT/hyperflare"
+    LINK_ARGS=(link --no-sync)
+    if (( USE_LOCAL_FLARE == 1 )); then
+      LINK_ARGS+=(--flare "$FLARE_ROOT/hyperflare")
+    fi
+    if (( USE_LOCAL_FLASHINFER == 1 )); then
+      LINK_ARGS+=(--flashinfer "$FLARE_ROOT/flashinfer")
+    fi
+    .venv/bin/python scripts/dev_env.py "${LINK_ARGS[@]}"
   fi
 )
 

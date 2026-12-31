@@ -97,22 +97,41 @@ case "$NANO_NO_STREAM_OVERLAP" in
     exit 1
     ;;
 esac
+case "$FLARE_REUSE_WEIGHTS" in
+  0|1) ;;
+  *)
+    echo "ERROR: Invalid FLARE_REUSE_WEIGHTS='$FLARE_REUSE_WEIGHTS' (expected 0 or 1)." >&2
+    exit 1
+    ;;
+esac
+if [[ -n "$FLARE_COMPILE_WORKERS" ]]; then
+  if ! _uint_in_range "$FLARE_COMPILE_WORKERS" 1 256; then
+    echo "ERROR: Invalid FLARE_COMPILE_WORKERS='$FLARE_COMPILE_WORKERS' (expected canonical integer 1..256)." >&2
+    exit 1
+  fi
+fi
+case "$FLARE_EXPORT_NO_ADAPTIVE_VERIFICATION" in
+  0|1) ;;
+  *)
+    echo "ERROR: Invalid FLARE_EXPORT_NO_ADAPTIVE_VERIFICATION='$FLARE_EXPORT_NO_ADAPTIVE_VERIFICATION' (expected 0 or 1)." >&2
+    exit 1
+    ;;
+esac
+case "$SPARK_MALLOC_TRIM" in
+  0|1) ;;
+  *)
+    echo "ERROR: Invalid SPARK_MALLOC_TRIM='$SPARK_MALLOC_TRIM' (expected 0 or 1)." >&2
+    exit 1
+    ;;
+esac
+EXPORT_PIN_CPUS="$(_resolve_export_cpu_affinity)"
 if [[ -n "$B12X_COMPILE_WORKERS" ]]; then
   if ! _uint_in_range "$B12X_COMPILE_WORKERS" 1 1024; then
     echo "ERROR: Invalid B12X_COMPILE_WORKERS='$B12X_COMPILE_WORKERS' (expected canonical integer >= 1)." >&2
     exit 1
   fi
 fi
-PDL_NORM="$(_norm_b12x_bool "$B12X_SM120_CONSUMER_PDL" "B12X_SM120_CONSUMER_PDL")"
-DSMEM_NORM="$(_norm_b12x_bool "$B12X_SM120_DSMEM_SPLIT" "B12X_SM120_DSMEM_SPLIT")"
-GEMV_DSMEM_NORM="$(_norm_b12x_bool "$B12X_TC_GEMV_DSMEM_SPLIT" "B12X_TC_GEMV_DSMEM_SPLIT")"
-case "$B12X_TURBO_ATTN" in
-  ""|0|1) ;;
-  *)
-    echo "ERROR: Invalid B12X_TURBO_ATTN='$B12X_TURBO_ATTN' (expected empty, 0, or 1)." >&2
-    exit 1
-    ;;
-esac
+B12X_MANIFEST_JSON="$(_collect_b12x_manifest_json)"
 
 case "$NANO_PACKED_PREFILL" in
   0|1) ;;
@@ -254,8 +273,12 @@ if [[ "$MODEL" == "nano" ]]; then
       echo "ERROR: FLARE_INCLUDE_NO_MTP=1 requires Nano draft tokens >= 1 (draft tokens = 0 already uses --no-mtp)." >&2
       exit 1
     fi
-    if [[ -n "$NANO_MTP_LOCAL_WINDOW" ]]; then
-      echo "ERROR: NANO_MTP_LOCAL_WINDOW requires Nano draft tokens >= 1 (got '$DRAFT_TOKENS')." >&2
+    if [[ "$FLARE_EXPORT_NO_ADAPTIVE_VERIFICATION" == "1" ]]; then
+      echo "ERROR: FLARE_EXPORT_NO_ADAPTIVE_VERIFICATION=1 requires Nano draft tokens >= 1 (got '$DRAFT_TOKENS')." >&2
+      exit 1
+    fi
+    if [[ -n "$NANO_MTP_LOCAL_WINDOW" || -n "$NANO_MTP_OVERLAY" ]]; then
+      echo "ERROR: NANO_MTP_LOCAL_WINDOW / NANO_MTP_OVERLAY require Nano draft tokens >= 1 (got '$DRAFT_TOKENS')." >&2
       exit 1
     fi
     DRAFT_HEAD_QUANT="none"
@@ -267,7 +290,7 @@ if [[ "$MODEL" == "nano" ]]; then
   fi
 
   # Probe Nano recipe help once in the parent shell if any explicit flag needs verification.
-  if [[ "$FLARE_LM_HEAD_QUANT" == "bf12" || "$FLARE_EXPERT_SCALE_COMPRESSION" == "csf" || "$FLARE_EXPERT_SCALE_COMPRESSION" == "native" || -n "$NANO_MOE_W2_COMPACT" || "$NANO_PACKED_PREFILL" == "1" || "$NANO_MIXED_PREFILL" == "1" || -n "$NANO_MTP_LOCAL_WINDOW" || "$NANO_NO_STREAM_OVERLAP" == "1" || "$FLARE_INCLUDE_NO_MTP" == "1" || "$NANO_DENSE_QUANT" == "mxfp8" ]]; then
+  if [[ "$FLARE_LM_HEAD_QUANT" == "bf12" || "$FLARE_EXPERT_SCALE_COMPRESSION" == "csf" || "$FLARE_EXPERT_SCALE_COMPRESSION" == "native" || -n "$NANO_MOE_W2_COMPACT" || "$NANO_PACKED_PREFILL" == "1" || "$NANO_MIXED_PREFILL" == "1" || -n "$NANO_MTP_LOCAL_WINDOW" || -n "$NANO_MTP_OVERLAY" || "$NANO_NO_STREAM_OVERLAP" == "1" || "$FLARE_INCLUDE_NO_MTP" == "1" || "$FLARE_EXPORT_NO_ADAPTIVE_VERIFICATION" == "1" || "$NANO_DENSE_QUANT" == "mxfp8" ]]; then
     _flare_probe_ignition_nano_help 1
   fi
   NANO_HELP="$FLARE_IGN_NANO_HELP"
@@ -350,6 +373,10 @@ if [[ "$MODEL" == "nano" ]]; then
       _require_export_flag "$NANO_HELP" "--include-no-mtp" "FLARE_INCLUDE_NO_MTP"
       EXPORT_ARGS+=(--include-no-mtp)
     fi
+    if [[ "$FLARE_EXPORT_NO_ADAPTIVE_VERIFICATION" == "1" ]]; then
+      _require_export_flag "$NANO_HELP" "--no-mtp-adaptive-verification" "FLARE_EXPORT_NO_ADAPTIVE_VERIFICATION"
+      EXPORT_ARGS+=(--no-mtp-adaptive-verification)
+    fi
     if [[ -n "$DRAFT_HEAD_QUANT" && "$DRAFT_HEAD_QUANT" != "none" ]]; then
       EXPORT_ARGS+=(--draft-head-quantization "$DRAFT_HEAD_QUANT")
     fi
@@ -369,6 +396,25 @@ if [[ "$MODEL" == "nano" ]]; then
     fi
     _require_export_flag "$NANO_HELP" "--mtp-local-window" "NANO_MTP_LOCAL_WINDOW"
     EXPORT_ARGS+=(--mtp-local-window "$NANO_MTP_LOCAL_WINDOW")
+    if [[ -z "$NANO_MTP_OVERLAY" ]]; then
+      echo "[WARN] NANO_MTP_LOCAL_WINDOW=${NANO_MTP_LOCAL_WINDOW} without NANO_MTP_OVERLAY can reduce long-context draft acceptance (docs/models/mistral.md:319)."
+    fi
+  fi
+  if [[ -n "$NANO_MTP_OVERLAY" ]]; then
+    if [[ -z "${NANO_MTP_OVERLAY//[[:space:]]/}" ]]; then
+      echo "ERROR: Invalid NANO_MTP_OVERLAY='$NANO_MTP_OVERLAY' (must not be whitespace-only)." >&2
+      exit 1
+    fi
+    NANO_MTP_OVERLAY_ABS="$(_abs_path "$NANO_MTP_OVERLAY")"
+    if [[ ! -f "$NANO_MTP_OVERLAY_ABS" ]]; then
+      echo "ERROR: NANO_MTP_OVERLAY file not found: '$NANO_MTP_OVERLAY_ABS'." >&2
+      exit 1
+    fi
+    if [[ "$NANO_MIXED_PREFILL" == "1" ]]; then
+      echo "[INFO] Note: NANO_MIXED_PREFILL=1 cannot accompany --mtp-overlay if the overlay includes GlobalKVTap (mistral5/bootstrap.py:831)."
+    fi
+    _require_export_flag "$NANO_HELP" "--mtp-overlay" "NANO_MTP_OVERLAY"
+    EXPORT_ARGS+=(--mtp-overlay "$NANO_MTP_OVERLAY_ABS")
   fi
   if [[ "$NANO_NO_STREAM_OVERLAP" == "1" ]]; then
     _require_export_flag "$NANO_HELP" "--no-stream-overlap" "NANO_NO_STREAM_OVERLAP"
@@ -413,8 +459,8 @@ elif [[ "$MODEL" == "glimmer" ]]; then
   DRAFT_TOKENS="$(_glimmer_export_draft_tokens)"
 
   if (( DRAFT_TOKENS == 0 )); then
-    if [[ -n "$GLIMMER_DRAFT_HEAD_QUANT" || -n "$GLIMMER_DRAFT_BODY_QUANT" || -n "$FLARE_SPEC_GRAPH_BUDGET" || "$FLARE_INCLUDE_NO_MTP" == "1" ]]; then
-      echo "ERROR: GLIMMER_DRAFT_HEAD_QUANT / GLIMMER_DRAFT_BODY_QUANT / FLARE_SPEC_GRAPH_BUDGET / FLARE_INCLUDE_NO_MTP require Glimmer draft tokens >= 1 (draft tokens = 0 uses --no-mtp)." >&2
+    if [[ -n "$GLIMMER_DRAFT_HEAD_QUANT" || -n "$GLIMMER_DRAFT_BODY_QUANT" || -n "$FLARE_SPEC_GRAPH_BUDGET" || "$FLARE_INCLUDE_NO_MTP" == "1" || "$FLARE_EXPORT_NO_ADAPTIVE_VERIFICATION" == "1" ]]; then
+      echo "ERROR: GLIMMER_DRAFT_HEAD_QUANT / GLIMMER_DRAFT_BODY_QUANT / FLARE_SPEC_GRAPH_BUDGET / FLARE_INCLUDE_NO_MTP / FLARE_EXPORT_NO_ADAPTIVE_VERIFICATION require Glimmer draft tokens >= 1 (draft tokens = 0 uses --no-mtp)." >&2
       exit 1
     fi
   else
@@ -516,7 +562,7 @@ else:
   )
 
   GLIMMER_HELP=""
-  if [[ -n "$GLIMMER_DRAFT_HEAD_QUANT" || -n "$GLIMMER_DRAFT_BODY_QUANT" || "$FLARE_LANGUAGE_MODEL_ONLY" == "1" || -n "$FLARE_SPEC_GRAPH_BUDGET" || "$FLARE_INCLUDE_NO_MTP" == "1" ]]; then
+  if [[ -n "$GLIMMER_DRAFT_HEAD_QUANT" || -n "$GLIMMER_DRAFT_BODY_QUANT" || "$FLARE_LANGUAGE_MODEL_ONLY" == "1" || -n "$FLARE_SPEC_GRAPH_BUDGET" || "$FLARE_INCLUDE_NO_MTP" == "1" || "$FLARE_EXPORT_NO_ADAPTIVE_VERIFICATION" == "1" ]]; then
     GLIMMER_HELP_RC=0
     GLIMMER_HELP="$("$IGNITION_BIN" export muse-glimmer-1.5-30b-nvfp4 --help 2>&1)" || GLIMMER_HELP_RC=$?
     if (( GLIMMER_HELP_RC != 0 )) || ! grep -qE -- '--mtp-draft-tokens|--kv-cache-dtype' <<< "$GLIMMER_HELP"; then
@@ -546,9 +592,15 @@ else:
       _require_export_flag "$GLIMMER_HELP" "--include-no-mtp" "FLARE_INCLUDE_NO_MTP"
       EXPORT_ARGS+=(--include-no-mtp)
     fi
+    if [[ "$FLARE_EXPORT_NO_ADAPTIVE_VERIFICATION" == "1" ]]; then
+      _require_export_flag "$GLIMMER_HELP" "--no-mtp-adaptive-verification" "FLARE_EXPORT_NO_ADAPTIVE_VERIFICATION"
+      EXPORT_ARGS+=(--no-mtp-adaptive-verification)
+    fi
     if [[ -n "$FLARE_SPEC_GRAPH_BUDGET" ]]; then
       _require_export_flag "$GLIMMER_HELP" "--speculative-graph-budget" "FLARE_SPEC_GRAPH_BUDGET"
       EXPORT_ARGS+=(--speculative-graph-budget "$FLARE_SPEC_GRAPH_BUDGET")
+    elif (( FLARE_MAX_CONCURRENCY >= 4 )); then
+      echo "[INFO] Tip: On GB10/SM121 at C>=4, default Glimmer graph budget=16 skips the 32-token bucket (jumping 24->48 across SM121's M=32 A16/W4A4 MLP crossover). Set FLARE_SPEC_GRAPH_BUDGET=32 for a 100% lossless fix."
     fi
     if [[ -n "$GLIMMER_DRAFT_HEAD_QUANT" ]]; then
       _require_export_flag "$GLIMMER_HELP" "--draft-head-quantization" "GLIMMER_DRAFT_HEAD_QUANT"
@@ -580,6 +632,22 @@ if [[ "$FLARE_EFF_NO_GPU_KV_CODEC" == "1" ]]; then
   echo "[INFO] Enabling --no-gpu-kv-codec (#1302: reclaims KV-codec Green-Context SMs depending on driver/CUDA alignment)."
 fi
 
+if [[ "$FLARE_REUSE_WEIGHTS" == "1" ]]; then
+  _flare_probe_ignition_top_help 1
+  _require_export_flag "$FLARE_IGN_TOP_HELP" "--reuse-weights" "FLARE_REUSE_WEIGHTS"
+  EXPORT_ARGS+=(--reuse-weights)
+  echo "[INFO] Enabling --reuse-weights (skips re-hashing/quantizing cached default weights for faster A/B re-exports)."
+fi
+
+if [[ -n "$FLARE_COMPILE_WORKERS" ]]; then
+  _flare_probe_ignition_top_help 1
+  if ! grep -Fq -- "--compile-workers" <<< "$FLARE_IGN_TOP_HELP" && ! grep -Fq -- "--compile-workers" <<< "${NANO_HELP:-}${GLIMMER_HELP:-}"; then
+    echo "ERROR: FLARE_COMPILE_WORKERS='$FLARE_COMPILE_WORKERS' requested --compile-workers, but installed ignition does not support it." >&2
+    exit 1
+  fi
+  EXPORT_ARGS+=(--compile-workers "$FLARE_COMPILE_WORKERS")
+fi
+
 if [[ "$FLARE_LOCK_GPU_CLOCKS" == "1" ]]; then
   EXPORT_ARGS+=(--lock-gpu-clocks)
 fi
@@ -596,28 +664,32 @@ ENV_ARGS=(
 if [[ -n "${CUDA_HOME:-}" ]]; then
   ENV_ARGS+=(--setenv="CUDA_HOME=$CUDA_HOME")
 fi
+if [[ "$SPARK_MALLOC_TRIM" == "1" ]]; then
+  ENV_ARGS+=(
+    --setenv=MALLOC_ARENA_MAX=4
+    --setenv=MALLOC_MMAP_THRESHOLD_=65536
+    --setenv=MALLOC_TRIM_THRESHOLD_=65536
+  )
+fi
+if [[ -n "$EXPORT_PIN_CPUS" ]]; then
+  ENV_ARGS+=(--property="CPUAffinity=$EXPORT_PIN_CPUS")
+fi
+
 SELECTED_B12X_KEYS=()
 B12X_LOG=()
-if [[ -n "$PDL_NORM" ]]; then
-  ENV_ARGS+=(--setenv="B12X_SM120_CONSUMER_PDL=$PDL_NORM")
-  SELECTED_B12X_KEYS+=(B12X_SM120_CONSUMER_PDL)
-  B12X_LOG+=("B12X_SM120_CONSUMER_PDL=$PDL_NORM")
-fi
-if [[ -n "$DSMEM_NORM" ]]; then
-  ENV_ARGS+=(--setenv="B12X_SM120_DSMEM_SPLIT=$DSMEM_NORM")
-  SELECTED_B12X_KEYS+=(B12X_SM120_DSMEM_SPLIT)
-  B12X_LOG+=("B12X_SM120_DSMEM_SPLIT=$DSMEM_NORM")
-fi
-if [[ -n "$GEMV_DSMEM_NORM" ]]; then
-  ENV_ARGS+=(--setenv="B12X_TC_GEMV_DSMEM_SPLIT=$GEMV_DSMEM_NORM")
-  SELECTED_B12X_KEYS+=(B12X_TC_GEMV_DSMEM_SPLIT)
-  B12X_LOG+=("B12X_TC_GEMV_DSMEM_SPLIT=$GEMV_DSMEM_NORM")
-fi
+while IFS=$'\t' read -r _bk _bv; do
+  [[ -z "$_bk" ]] && continue
+  ENV_ARGS+=(--setenv="${_bk}=${_bv}")
+  SELECTED_B12X_KEYS+=("$_bk")
+  B12X_LOG+=("${_bk}=${_bv}")
+done < <(python3 -c '
+import json, sys
+for k, v in sorted(json.loads(sys.argv[1]).items()):
+    print(f"{k}\t{v}")
+' "$B12X_MANIFEST_JSON")
+unset _bk _bv
 if [[ "$B12X_TURBO_ATTN" == "1" ]]; then
-  ENV_ARGS+=(--setenv="B12X_TURBO_ATTN=1")
-  SELECTED_B12X_KEYS+=(B12X_TURBO_ATTN)
-  B12X_LOG+=("B12X_TURBO_ATTN=1")
-  echo "[WARN] B12X_TURBO_ATTN=1 enables NON-LOSSLESS FP8 MMA paged attention (verify KLD/quality before use)."
+  echo "[WARN] B12X_TURBO_ATTN=1 enables NON-LOSSLESS FP8 MMA paged attention (verify KLD/quality before use; disables SM121 extend_fp8_kv_repack_d128)."
 elif [[ "$B12X_TURBO_ATTN" == "0" ]]; then
   ENV_ARGS+=(--setenv="B12X_TURBO_ATTN=0")
   SELECTED_B12X_KEYS+=(B12X_TURBO_ATTN)
@@ -648,6 +720,19 @@ unset_vars = {
     "B12X_SM120_CONSUMER_PDL",
     "B12X_SM120_DSMEM_SPLIT",
     "B12X_TC_GEMV_DSMEM_SPLIT",
+    "B12X_NVFP4_TC_GEMV_PDL",
+    "B12X_MXFP8_TC_GEMV_PDL",
+    "B12X_WO_TC_GEMV_PDL",
+    "B12X_BF16_GEMV_PDL",
+    "B12X_DSA_INDEXER_PDL",
+    "B12X_WARP_HIST_TOPK_PDL",
+    "B12X_PREFILL_128X256_PDL",
+    "B12X_SITU_MOE_PDL",
+    "B12X_SPEC_FUSE_PDL",
+    "B12X_FUSED_FP8_PREFILL",
+    "B12X_DENSE_ATOM_24",
+    "B12X_PAGED_DECODE_GRAPH_CHUNK_PAGES",
+    "B12X_PAGED_DECODE_GRAPH_MIN_CHUNK_PAGES",
     "B12X_TURBO_ATTN",
     "B12X_COMPILE_WORKERS",
 }
