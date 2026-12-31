@@ -13,7 +13,7 @@ if [[ ! -x "$LLAMA_SWAP_BIN" ]]; then
   exit 1
 fi
 
-FLARE_BIN="${FLARE_BIN:-$FLARE_ROOT/hyperflare/flare-cli/target/release/flare}"
+FLARE_BIN="$(_resolve_flare_bin)"
 if [[ ! -x "$FLARE_BIN" ]]; then
   echo "ERROR: flare binary not found at $FLARE_BIN. Run ./scripts/hyperflare-build.sh first." >&2
   exit 1
@@ -153,6 +153,25 @@ for _cvar in FLARE_SERVE_MAX_CONCURRENCY NANO_SERVE_MAX_CONCURRENCY GLIMMER_SERV
   fi
 done
 unset _cvar _cval
+if [[ -n "$FLARE_SERVE_DRAFT_TOKENS" ]]; then
+  echo "ERROR: Global FLARE_SERVE_DRAFT_TOKENS='$FLARE_SERVE_DRAFT_TOKENS' is ambiguous in llama-swap-start.sh (Nano and Glimmer have independent draft graphs)." >&2
+  echo "       Use NANO_SERVE_DRAFT_TOKENS=<k> and/or GLIMMER_SERVE_DRAFT_TOKENS=<k> instead." >&2
+  exit 1
+fi
+for _dvar in NANO_SERVE_DRAFT_TOKENS GLIMMER_SERVE_DRAFT_TOKENS; do
+  _dval="${!_dvar:-}"
+  if [[ -n "$_dval" ]] && ! _is_uint "$_dval"; then
+    echo "ERROR: Invalid ${_dvar}='${_dval}' (expected canonical integer >= 0)." >&2
+    exit 1
+  fi
+done
+unset _dvar _dval
+if [[ -n "$NANO_SERVE_DRAFT_TOKENS" ]]; then
+  NANO_K="$NANO_SERVE_DRAFT_TOKENS"
+fi
+if [[ -n "$GLIMMER_SERVE_DRAFT_TOKENS" ]]; then
+  GLIMMER_K="$GLIMMER_SERVE_DRAFT_TOKENS"
+fi
 case "$FLARE_LOSSLESS_KV_COMPRESSION" in
   ""|off|cpu|gpu) ;;
   *)
@@ -161,12 +180,13 @@ case "$FLARE_LOSSLESS_KV_COMPRESSION" in
     ;;
 esac
 _validate_kv_cache_extend "$FLARE_KV_CACHE_EXTEND"
+_validate_prefix_cache_memory "$FLARE_PREFIX_CACHE_MEMORY"
 if [[ -n "${EXTRA_FLARE_ARGS:-}" ]]; then
   _split_extra_flare_args "$EXTRA_FLARE_ARGS" >/dev/null
 fi
 if [[ "$FLARE_LOSSLESS_KV_COMPRESSION" == "cpu" || "$FLARE_LOSSLESS_KV_COMPRESSION" == "gpu" ]]; then
-  if ! _has_prefix_cache_offload_tier "${EXTRA_FLARE_ARGS:-}" ""; then
-    echo "ERROR: FLARE_LOSSLESS_KV_COMPRESSION=${FLARE_LOSSLESS_KV_COMPRESSION} requires a prefix-cache offload tier (--prefix-cache-memory/disk/pool in EXTRA_FLARE_ARGS)." >&2
+  if ! _has_prefix_cache_offload_tier "${EXTRA_FLARE_ARGS:-}" "$FLARE_PREFIX_CACHE_MEMORY"; then
+    echo "ERROR: FLARE_LOSSLESS_KV_COMPRESSION=${FLARE_LOSSLESS_KV_COMPRESSION} requires a prefix-cache offload tier (FLARE_PREFIX_CACHE_MEMORY=8G or --prefix-cache-disk/pool in EXTRA_FLARE_ARGS)." >&2
     exit 1
   fi
 fi
@@ -174,7 +194,8 @@ fi
 # Probe supported flare run flags once before generating llama-swap.yaml (and before stopping live services).
 FLARE_PASS_KV_CODEC=""
 FLARE_PASS_KV_EXTEND=""
-if [[ -n "$FLARE_LOSSLESS_KV_COMPRESSION" || -n "$FLARE_KV_CACHE_EXTEND" ]]; then
+FLARE_PASS_PREFIX_MEM=""
+if [[ -n "$FLARE_LOSSLESS_KV_COMPRESSION" || -n "$FLARE_KV_CACHE_EXTEND" || -n "$FLARE_PREFIX_CACHE_MEMORY" ]]; then
   FLARE_RUN_HELP="$("$FLARE_BIN" run --help 2>&1 || true)"
   if [[ -n "$FLARE_LOSSLESS_KV_COMPRESSION" ]]; then
     if grep -Fq -- "--lossless-kv-compression" <<< "$FLARE_RUN_HELP"; then
@@ -189,6 +210,14 @@ if [[ -n "$FLARE_LOSSLESS_KV_COMPRESSION" || -n "$FLARE_KV_CACHE_EXTEND" ]]; the
       FLARE_PASS_KV_EXTEND="$FLARE_KV_CACHE_EXTEND"
     else
       echo "ERROR: FLARE_KV_CACHE_EXTEND='$FLARE_KV_CACHE_EXTEND' requested --kv-cache-extend, but installed flare does not support it." >&2
+      exit 1
+    fi
+  fi
+  if [[ -n "$FLARE_PREFIX_CACHE_MEMORY" ]]; then
+    if grep -Fq -- "--prefix-cache-memory" <<< "$FLARE_RUN_HELP"; then
+      FLARE_PASS_PREFIX_MEM="$FLARE_PREFIX_CACHE_MEMORY"
+    else
+      echo "ERROR: FLARE_PREFIX_CACHE_MEMORY='$FLARE_PREFIX_CACHE_MEMORY' requested --prefix-cache-memory, but installed flare does not support it." >&2
       exit 1
     fi
   fi
@@ -262,6 +291,7 @@ FLARE_SERVE_MAX_CONCURRENCY="$FLARE_SERVE_MAX_CONCURRENCY" \
 FLARE_MTP_ADAPTIVE_VERIFICATION="$FLARE_MTP_ADAPTIVE_VERIFICATION" \
 FLARE_PASS_KV_CODEC="$FLARE_PASS_KV_CODEC" \
 FLARE_PASS_KV_EXTEND="$FLARE_PASS_KV_EXTEND" \
+FLARE_PASS_PREFIX_MEM="$FLARE_PASS_PREFIX_MEM" \
 FLARE_LANGUAGE_MODEL_ONLY="$FLARE_LANGUAGE_MODEL_ONLY" \
 DEV_FP="$DEV_FP" \
 EXTRA_FLARE_ARGS="${EXTRA_FLARE_ARGS:-}" \
@@ -289,6 +319,7 @@ mem_limit = os.environ.get("FLARE_MEMORY_LIMIT", "")
 adaptive_mode = os.environ.get("FLARE_MTP_ADAPTIVE_VERIFICATION", "auto")
 kv_codec = os.environ.get("FLARE_PASS_KV_CODEC", "")
 kv_extend = os.environ.get("FLARE_PASS_KV_EXTEND", "")
+prefix_mem = os.environ.get("FLARE_PASS_PREFIX_MEM", "")
 text_only = os.environ.get("FLARE_LANGUAGE_MODEL_ONLY", "0") == "1"
 dev_fp = os.environ.get("DEV_FP", "")
 extra_args = shlex.split(os.environ.get("EXTRA_FLARE_ARGS", "")) if os.environ.get("EXTRA_FLARE_ARGS") else []
@@ -329,6 +360,8 @@ def build_cmd(core_path, served_name, drafts, eff_conc):
         parts.extend(["--lossless-kv-compression", kv_codec])
     if kv_extend:
         parts.extend(["--kv-cache-extend", kv_extend])
+    if prefix_mem:
+        parts.extend(["--prefix-cache-memory", prefix_mem])
     if dev_fp:
         parts.extend(["--dangerously-approve-key", dev_fp, "--dangerously-accept-publisher", "local-development"])
     if mem_limit:

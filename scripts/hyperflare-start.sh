@@ -32,6 +32,13 @@ elif [[ "$MODEL" == "glimmer" ]]; then
   fi
 fi
 
+if [[ -n "$FLARE_SERVE_DRAFT_TOKENS" ]]; then
+  if ! _is_uint "$FLARE_SERVE_DRAFT_TOKENS"; then
+    echo "ERROR: Invalid FLARE_SERVE_DRAFT_TOKENS='$FLARE_SERVE_DRAFT_TOKENS' (expected canonical integer >= 0)." >&2
+    exit 1
+  fi
+fi
+
 case "$FLARE_MTP_ADAPTIVE_VERIFICATION" in
   auto|1|on|0|off) ;;
   *)
@@ -53,6 +60,7 @@ case "$FLARE_LOSSLESS_KV_COMPRESSION" in
     ;;
 esac
 _validate_kv_cache_extend "$FLARE_KV_CACHE_EXTEND"
+_validate_prefix_cache_memory "$FLARE_PREFIX_CACHE_MEMORY"
 
 EXTRA_ARGS_ARR=()
 if [[ -n "${EXTRA_FLARE_ARGS:-}" ]]; then
@@ -63,8 +71,8 @@ if [[ -n "${EXTRA_FLARE_ARGS:-}" ]]; then
 fi
 
 if [[ "$FLARE_LOSSLESS_KV_COMPRESSION" == "cpu" || "$FLARE_LOSSLESS_KV_COMPRESSION" == "gpu" ]]; then
-  if ! _has_prefix_cache_offload_tier "${EXTRA_FLARE_ARGS:-}" ""; then
-    echo "ERROR: FLARE_LOSSLESS_KV_COMPRESSION=${FLARE_LOSSLESS_KV_COMPRESSION} requires a prefix-cache offload tier (--prefix-cache-memory/disk/pool in EXTRA_FLARE_ARGS)." >&2
+  if ! _has_prefix_cache_offload_tier "${EXTRA_FLARE_ARGS:-}" "$FLARE_PREFIX_CACHE_MEMORY"; then
+    echo "ERROR: FLARE_LOSSLESS_KV_COMPRESSION=${FLARE_LOSSLESS_KV_COMPRESSION} requires a prefix-cache offload tier (FLARE_PREFIX_CACHE_MEMORY=8G or --prefix-cache-disk/pool in EXTRA_FLARE_ARGS)." >&2
     exit 1
   fi
 fi
@@ -79,7 +87,7 @@ fi
 # Enforce mutual exclusion with all other GPU engines on shared 128 GB unified memory.
 _assert_no_other_engines hyperflare
 
-FLARE_BIN="${FLARE_BIN:-$FLARE_ROOT/hyperflare/flare-cli/target/release/flare}"
+FLARE_BIN="$(_resolve_flare_bin)"
 if [[ ! -x "$FLARE_BIN" ]]; then
   echo "ERROR: flare binary not found at $FLARE_BIN. Run ./scripts/hyperflare-build.sh first." >&2
   exit 1
@@ -109,7 +117,7 @@ if [[ -z "$PACKAGE" || ! -f "$PACKAGE" ]]; then
   else
     echo "Run: MODEL=glimmer GLIMMER_KV_DTYPE=$GLIMMER_KV_DTYPE ./scripts/hyperflare-export.sh  (include matching export env vars, or set FLARE_CORE_RECORD=<key>)" >&2
   fi
-  echo "(Or pass an explicit core path via FLARE_PACKAGE=/path/to/model.safetensors)" >&2
+  echo "(Or pass an explicit core path via FLARE_PACKAGE=/path/to/model.safetensors; use FLARE_SERVE_DRAFT_TOKENS=<k> to override drafts at serve time on an existing core.)" >&2
   exit 1
 fi
 
@@ -117,17 +125,10 @@ RECORDED_K=""
 if [[ -n "$MODE_MTP_RECORD" && -f "$MODE_MTP_RECORD" ]]; then
   RECORDED_K="$(head -n 1 "$MODE_MTP_RECORD" | tr -d '\r\n')"
 fi
-if [[ "$MODEL" == "nano" ]]; then
-  if [[ -z "${MTP_DRAFT_TOKENS:-}" && -z "${FLARE_PACKAGE:-}" ]] && _is_uint "$RECORDED_K"; then
-    DEFAULT_K="$RECORDED_K"
-  fi
-  DRAFT_TOKENS="${MTP_DRAFT_TOKENS:-$DEFAULT_K}"
-else
-  if [[ -z "${FLARE_PACKAGE:-}" ]] && _is_uint "$RECORDED_K"; then
-    DEFAULT_K="$RECORDED_K"
-  fi
-  DRAFT_TOKENS="$DEFAULT_K"
+if [[ -z "$FLARE_SERVE_DRAFT_TOKENS" && -z "${FLARE_PACKAGE:-}" ]] && _is_uint "$RECORDED_K"; then
+  DEFAULT_K="$RECORDED_K"
 fi
+DRAFT_TOKENS="${FLARE_SERVE_DRAFT_TOKENS:-$DEFAULT_K}"
 if ! _is_uint "$DRAFT_TOKENS"; then
   echo "ERROR: Invalid draft token count '$DRAFT_TOKENS' (expected canonical integer >= 0)." >&2
   exit 1
@@ -146,7 +147,8 @@ fi
 # Probe supported flare run flags and validate runtime overrides against core metadata BEFORE stopping any live service.
 FLARE_PASS_KV_CODEC=""
 FLARE_PASS_KV_EXTEND=""
-if [[ -n "$FLARE_LOSSLESS_KV_COMPRESSION" || -n "$FLARE_KV_CACHE_EXTEND" ]]; then
+FLARE_PASS_PREFIX_MEM=""
+if [[ -n "$FLARE_LOSSLESS_KV_COMPRESSION" || -n "$FLARE_KV_CACHE_EXTEND" || -n "$FLARE_PREFIX_CACHE_MEMORY" ]]; then
   FLARE_RUN_HELP="$("$FLARE_BIN" run --help 2>&1 || true)"
   if [[ -n "$FLARE_LOSSLESS_KV_COMPRESSION" ]]; then
     if grep -Fq -- "--lossless-kv-compression" <<< "$FLARE_RUN_HELP"; then
@@ -161,6 +163,14 @@ if [[ -n "$FLARE_LOSSLESS_KV_COMPRESSION" || -n "$FLARE_KV_CACHE_EXTEND" ]]; the
       FLARE_PASS_KV_EXTEND="$FLARE_KV_CACHE_EXTEND"
     else
       echo "ERROR: FLARE_KV_CACHE_EXTEND='$FLARE_KV_CACHE_EXTEND' requested --kv-cache-extend, but installed flare does not support it." >&2
+      exit 1
+    fi
+  fi
+  if [[ -n "$FLARE_PREFIX_CACHE_MEMORY" ]]; then
+    if grep -Fq -- "--prefix-cache-memory" <<< "$FLARE_RUN_HELP"; then
+      FLARE_PASS_PREFIX_MEM="$FLARE_PREFIX_CACHE_MEMORY"
+    else
+      echo "ERROR: FLARE_PREFIX_CACHE_MEMORY='$FLARE_PREFIX_CACHE_MEMORY' requested --prefix-cache-memory, but installed flare does not support it." >&2
       exit 1
     fi
   fi
@@ -210,6 +220,9 @@ if [[ -n "$FLARE_PASS_KV_CODEC" ]]; then
 fi
 if [[ -n "$FLARE_PASS_KV_EXTEND" ]]; then
   CMD+=(--kv-cache-extend "$FLARE_PASS_KV_EXTEND")
+fi
+if [[ -n "$FLARE_PASS_PREFIX_MEM" ]]; then
+  CMD+=(--prefix-cache-memory "$FLARE_PASS_PREFIX_MEM")
 fi
 
 # Local development-signed cores require explicit publisher approval on unattended
@@ -270,7 +283,7 @@ fi
 echo "Starting HyperFlare (${FLARE_SERVICE}.service)..."
 echo "  Model:   $MODEL ($RECORD_KEY) -> $SERVED_MODEL_NAME"
 echo "  Package: $PACKAGE"
-echo "  Config:  drafts=$DRAFT_TOKENS, mem=$FLARE_MEMORY_LIMIT, policy=$FLARE_SCHEDULER_POLICY, serve_concurrency=${EFFECTIVE_SERVE_CONCURRENCY:-auto}, adaptive_verify=$FLARE_MTP_ADAPTIVE_VERIFICATION, kv_codec=${FLARE_PASS_KV_CODEC:-default}, cpu_pin=${PIN_CPUS:-off}"
+echo "  Config:  drafts=$DRAFT_TOKENS, mem=${FLARE_MEMORY_LIMIT:-auto(greedy)}, policy=$FLARE_SCHEDULER_POLICY, serve_concurrency=${EFFECTIVE_SERVE_CONCURRENCY:-auto}, adaptive_verify=$FLARE_MTP_ADAPTIVE_VERIFICATION, kv_codec=${FLARE_PASS_KV_CODEC:-default}, prefix_mem=${FLARE_PASS_PREFIX_MEM:-default}, cpu_pin=${PIN_CPUS:-off}"
 echo "  Listen:  http://${HOST}:${PORT}/v1"
 
 systemd-run --user --unit="$FLARE_SERVICE" --collect \

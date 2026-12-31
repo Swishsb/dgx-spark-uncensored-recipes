@@ -83,6 +83,36 @@ if [[ -n "$FLARE_SPEC_GRAPH_BUDGET" ]]; then
     exit 1
   fi
 fi
+case "$FLARE_INCLUDE_NO_MTP" in
+  0|1) ;;
+  *)
+    echo "ERROR: Unknown FLARE_INCLUDE_NO_MTP='$FLARE_INCLUDE_NO_MTP' (expected 0 or 1)." >&2
+    exit 1
+    ;;
+esac
+case "$NANO_NO_STREAM_OVERLAP" in
+  0|1) ;;
+  *)
+    echo "ERROR: Unknown NANO_NO_STREAM_OVERLAP='$NANO_NO_STREAM_OVERLAP' (expected 0 or 1)." >&2
+    exit 1
+    ;;
+esac
+if [[ -n "$B12X_COMPILE_WORKERS" ]]; then
+  if ! _is_uint "$B12X_COMPILE_WORKERS" || (( B12X_COMPILE_WORKERS < 1 )); then
+    echo "ERROR: Invalid B12X_COMPILE_WORKERS='$B12X_COMPILE_WORKERS' (expected canonical integer >= 1)." >&2
+    exit 1
+  fi
+fi
+PDL_NORM="$(_norm_b12x_bool "$B12X_SM120_CONSUMER_PDL" "B12X_SM120_CONSUMER_PDL")"
+DSMEM_NORM="$(_norm_b12x_bool "$B12X_SM120_DSMEM_SPLIT" "B12X_SM120_DSMEM_SPLIT")"
+GEMV_DSMEM_NORM="$(_norm_b12x_bool "$B12X_TC_GEMV_DSMEM_SPLIT" "B12X_TC_GEMV_DSMEM_SPLIT")"
+case "$B12X_TURBO_ATTN" in
+  ""|0|1) ;;
+  *)
+    echo "ERROR: Invalid B12X_TURBO_ATTN='$B12X_TURBO_ATTN' (expected empty, 0, or 1)." >&2
+    exit 1
+    ;;
+esac
 
 case "$NANO_PACKED_PREFILL" in
   0|1) ;;
@@ -229,7 +259,7 @@ if [[ "$MODEL" == "nano" ]]; then
 
   # Probe installed mistral5 recipe CLI flags for forward-compatible lossless speedups (#552, #638, #746, #609, #610, #582).
   NANO_HELP=""
-  if [[ "$FLARE_LM_HEAD_QUANT" != "off" || "$FLARE_EXPERT_SCALE_COMPRESSION" != "off" || -n "$NANO_MOE_W2_COMPACT" || "$NANO_PACKED_PREFILL" == "1" || "$NANO_MIXED_PREFILL" == "1" || -n "$NANO_MTP_LOCAL_WINDOW" || "$NANO_DENSE_QUANT" == "mxfp8" ]]; then
+  if [[ "$FLARE_LM_HEAD_QUANT" != "off" || "$FLARE_EXPERT_SCALE_COMPRESSION" != "off" || -n "$NANO_MOE_W2_COMPACT" || "$NANO_PACKED_PREFILL" == "1" || "$NANO_MIXED_PREFILL" == "1" || -n "$NANO_MTP_LOCAL_WINDOW" || "$FLARE_INCLUDE_NO_MTP" == "1" || "$NANO_NO_STREAM_OVERLAP" == "1" || "$NANO_DENSE_QUANT" == "mxfp8" ]]; then
     NANO_HELP="$(_flare_get_ignition_nano_help)"
   fi
 
@@ -313,6 +343,18 @@ if [[ "$MODEL" == "nano" ]]; then
     --autotune-effort "$FLARE_AUTOTUNE_EFFORT"
     --verbose
   )
+  if [[ "$FLARE_INCLUDE_NO_MTP" == "1" ]]; then
+    if (( DRAFT_TOKENS < 1 )); then
+      echo "ERROR: FLARE_INCLUDE_NO_MTP=1 requires Nano draft tokens >= 1 (draft tokens = 0 already builds MTP-disabled graphs)." >&2
+      exit 1
+    fi
+    _require_export_flag "$NANO_HELP" "--include-no-mtp" "FLARE_INCLUDE_NO_MTP"
+    EXPORT_ARGS+=(--include-no-mtp)
+  fi
+  if [[ "$NANO_NO_STREAM_OVERLAP" == "1" ]]; then
+    _require_export_flag "$NANO_HELP" "--no-stream-overlap" "NANO_NO_STREAM_OVERLAP"
+    EXPORT_ARGS+=(--no-stream-overlap)
+  fi
   if [[ "$NANO_PACKED_PREFILL" == "1" ]]; then
     _require_export_flag "$NANO_HELP" "--packed-prefill" "NANO_PACKED_PREFILL"
     EXPORT_ARGS+=(--packed-prefill)
@@ -351,13 +393,13 @@ if [[ "$MODEL" == "nano" ]]; then
   if [[ "$NANO_DENSE_QUANT" == "mxfp8" ]]; then
     _require_export_flag "$NANO_HELP" "--dense-quantization" "NANO_DENSE_QUANT"
     EXPORT_ARGS+=(--dense-quantization mxfp8)
-    echo "[WARN] NANO_DENSE_QUANT=mxfp8 is LOSSY (#812). Default OPT1 remains checkpoint-precision dense weights."
+    echo "[WARN] NANO_DENSE_QUANT=mxfp8 is LOSSY (#812) AND silently disables Mistral 5 persistent decode megakernels (PreparedMistral5RoutedLocal / PreparedMistral5Finish). Default OPT1 keeps checkpoint-precision dense weights."
   fi
 
   MANIFEST_JSON="$(_flare_core_manifest_json nano)"
   RECORD_KEY="$(_flare_core_record_key_for nano)"
   RECORDED_DRAFT_TOKENS="$DRAFT_TOKENS"
-  echo "=== Exporting HyperFlare core (MODEL=nano, key=$RECORD_KEY, FLARE_MODE=$FLARE_MODE, GDP=$GDP_QUANT, dense=${NANO_DENSE_QUANT:-checkpoint}, lm_head=$LM_HEAD_LABEL, scales=$SCALE_COMP_LABEL, MTP k=$DRAFT_TOKENS, draft_head=$DRAFT_HEAD_QUANT, max_conc=$FLARE_MAX_CONCURRENCY, img_conc=$FLARE_IMAGE_CONCURRENCY, spec_cap=$FLARE_SPEC_TOKEN_CAPACITY, packed_pf=$NANO_PACKED_PREFILL, mixed_pf=$NANO_MIXED_PREFILL, mtp_local_win=${NANO_MTP_LOCAL_WINDOW:-off}, prefill_chunk=$PREFILL_CHUNK, autotune=$FLARE_AUTOTUNE_EFFORT) ==="
+  echo "=== Exporting HyperFlare core (MODEL=nano, key=$RECORD_KEY, FLARE_MODE=$FLARE_MODE, GDP=$GDP_QUANT, dense=${NANO_DENSE_QUANT:-checkpoint}, lm_head=$LM_HEAD_LABEL, scales=$SCALE_COMP_LABEL, MTP k=$DRAFT_TOKENS, include_no_mtp=$FLARE_INCLUDE_NO_MTP, draft_head=$DRAFT_HEAD_QUANT, max_conc=$FLARE_MAX_CONCURRENCY, img_conc=$FLARE_IMAGE_CONCURRENCY, spec_cap=$FLARE_SPEC_TOKEN_CAPACITY, packed_pf=$NANO_PACKED_PREFILL, mixed_pf=$NANO_MIXED_PREFILL, mtp_local_win=${NANO_MTP_LOCAL_WINDOW:-off}, no_stream_overlap=$NANO_NO_STREAM_OVERLAP, prefill_chunk=$PREFILL_CHUNK, autotune=$FLARE_AUTOTUNE_EFFORT) ==="
 
 elif [[ "$MODEL" == "glimmer" ]]; then
   if [[ ! -f "$GLIMMER_MODEL_DIR/config.json" || ! -f "$GLIMMER_MODEL_DIR/model.safetensors.index.json" ]]; then
@@ -443,7 +485,7 @@ else:
   )
 
   GLIMMER_HELP=""
-  if [[ -n "$GLIMMER_DRAFT_HEAD_QUANT" || -n "$GLIMMER_DRAFT_BODY_QUANT" || "$FLARE_LANGUAGE_MODEL_ONLY" == "1" || -n "$FLARE_SPEC_GRAPH_BUDGET" ]]; then
+  if [[ -n "$GLIMMER_DRAFT_HEAD_QUANT" || -n "$GLIMMER_DRAFT_BODY_QUANT" || "$FLARE_LANGUAGE_MODEL_ONLY" == "1" || -n "$FLARE_SPEC_GRAPH_BUDGET" || "$FLARE_INCLUDE_NO_MTP" == "1" ]]; then
     GLIMMER_HELP="$("$IGNITION_BIN" export muse-glimmer-1.5-30b-nvfp4 --help 2>&1 || true)"
     if [[ -z "$GLIMMER_HELP" ]] || ! grep -qE -- '--mtp-draft-tokens|--kv-cache-dtype' <<< "$GLIMMER_HELP"; then
       GLIMMER_HELP="$("$IGNITION_BIN" export "$STAGE_DIR" --help 2>&1 || true)"
@@ -454,6 +496,14 @@ else:
     EXPORT_ARGS+=(--language-model-only)
   else
     EXPORT_ARGS+=(--image-concurrency "$FLARE_IMAGE_CONCURRENCY")
+  fi
+  if [[ "$FLARE_INCLUDE_NO_MTP" == "1" ]]; then
+    if (( DRAFT_TOKENS < 1 )); then
+      echo "ERROR: FLARE_INCLUDE_NO_MTP=1 requires GLIMMER_FLARE_DRAFT_TOKENS >= 1 (draft tokens = 0 already builds MTP-disabled graphs)." >&2
+      exit 1
+    fi
+    _require_export_flag "$GLIMMER_HELP" "--include-no-mtp" "FLARE_INCLUDE_NO_MTP"
+    EXPORT_ARGS+=(--include-no-mtp)
   fi
   if [[ -n "$FLARE_SPEC_GRAPH_BUDGET" ]]; then
     if (( DRAFT_TOKENS < 1 )); then
@@ -475,7 +525,7 @@ else:
   MANIFEST_JSON="$(_flare_core_manifest_json glimmer)"
   RECORD_KEY="$(_flare_core_record_key_for glimmer)"
   RECORDED_DRAFT_TOKENS="$DRAFT_TOKENS"
-  echo "=== Exporting HyperFlare core (MODEL=glimmer, key=$RECORD_KEY, KV=$GLIMMER_KV_DTYPE, DFlash-2 drafts=$DRAFT_TOKENS, assistant=$(basename "$GLIMMER_ASSISTANT_DIR"), draft_head=${GLIMMER_DRAFT_HEAD_QUANT:-checkpoint}, draft_body=${GLIMMER_DRAFT_BODY_QUANT:-checkpoint}, max_conc=$FLARE_MAX_CONCURRENCY, img_conc=$([[ "$FLARE_LANGUAGE_MODEL_ONLY" == "1" ]] && echo off || echo "$FLARE_IMAGE_CONCURRENCY"), spec_cap=$FLARE_SPEC_TOKEN_CAPACITY, graph_budget=${FLARE_SPEC_GRAPH_BUDGET:-default}, prefill_chunk=$PREFILL_CHUNK, text_only=$FLARE_LANGUAGE_MODEL_ONLY, Vision=$([[ "$FLARE_LANGUAGE_MODEL_ONLY" == "1" ]] && echo off || echo 50L), autotune=$FLARE_AUTOTUNE_EFFORT) ==="
+  echo "=== Exporting HyperFlare core (MODEL=glimmer, key=$RECORD_KEY, KV=$GLIMMER_KV_DTYPE, DFlash-2 drafts=$DRAFT_TOKENS, include_no_mtp=$FLARE_INCLUDE_NO_MTP, assistant=$(basename "$GLIMMER_ASSISTANT_DIR"), draft_head=${GLIMMER_DRAFT_HEAD_QUANT:-checkpoint}, draft_body=${GLIMMER_DRAFT_BODY_QUANT:-checkpoint}, max_conc=$FLARE_MAX_CONCURRENCY, img_conc=$([[ "$FLARE_LANGUAGE_MODEL_ONLY" == "1" ]] && echo off || echo "$FLARE_IMAGE_CONCURRENCY"), spec_cap=$FLARE_SPEC_TOKEN_CAPACITY, graph_budget=${FLARE_SPEC_GRAPH_BUDGET:-default}, prefill_chunk=$PREFILL_CHUNK, text_only=$FLARE_LANGUAGE_MODEL_ONLY, Vision=$([[ "$FLARE_LANGUAGE_MODEL_ONLY" == "1" ]] && echo off || echo 50L), autotune=$FLARE_AUTOTUNE_EFFORT) ==="
 fi
 
 # Optional NVIDIA/hyperflare-inference#1302: reclaim KV-codec SMs (8 SMs on R580/CUDA 13.0, 2 SMs on R595+/CUDA 13.1+).
@@ -495,13 +545,71 @@ if [[ "$FLARE_LOCK_GPU_CLOCKS" == "1" ]]; then
   EXPORT_ARGS+=(--lock-gpu-clocks)
 fi
 
+# Intentionally do NOT set PYTORCH_CUDA_ALLOC_CONF=max_split_size_mb:*:
+# upstream ignition/preparation/aot.py expects default CUDACachingAllocator for single-segment capture pool planning.
+# Also explicitly sanitize ambient systemd user-manager execution variables via UnsetEnvironment= so manager-level
+# PYTORCH_CUDA_ALLOC_CONF or B12X_* variables can never silently leak into a default export.
 ENV_ARGS=(
   --setenv="HOME=$HOME"
-  --setenv="PYTORCH_CUDA_ALLOC_CONF=max_split_size_mb:48"
   --setenv="PYTHONUNBUFFERED=1"
 )
 if [[ -n "${CUDA_HOME:-}" ]]; then
   ENV_ARGS+=(--setenv="CUDA_HOME=$CUDA_HOME")
+fi
+
+SELECTED_B12X_KEYS=()
+if [[ -n "$PDL_NORM" ]]; then
+  ENV_ARGS+=(--setenv="B12X_SM120_CONSUMER_PDL=$PDL_NORM")
+  SELECTED_B12X_KEYS+=("B12X_SM120_CONSUMER_PDL")
+  echo "[INFO] Forwarding B12X_SM120_CONSUMER_PDL=$PDL_NORM (100% lossless SM12x hardware PDL overlap)."
+fi
+if [[ -n "$DSMEM_NORM" ]]; then
+  ENV_ARGS+=(--setenv="B12X_SM120_DSMEM_SPLIT=$DSMEM_NORM")
+  SELECTED_B12X_KEYS+=("B12X_SM120_DSMEM_SPLIT")
+  echo "[INFO] Forwarding B12X_SM120_DSMEM_SPLIT=$DSMEM_NORM (100% lossless SM12x DSMEM cluster split-K)."
+fi
+if [[ -n "$GEMV_DSMEM_NORM" ]]; then
+  ENV_ARGS+=(--setenv="B12X_TC_GEMV_DSMEM_SPLIT=$GEMV_DSMEM_NORM")
+  SELECTED_B12X_KEYS+=("B12X_TC_GEMV_DSMEM_SPLIT")
+  echo "[INFO] Forwarding B12X_TC_GEMV_DSMEM_SPLIT=$GEMV_DSMEM_NORM (100% lossless TC GEMV DSMEM split-K)."
+fi
+if [[ -n "$B12X_TURBO_ATTN" ]]; then
+  ENV_ARGS+=(--setenv="B12X_TURBO_ATTN=$B12X_TURBO_ATTN")
+  SELECTED_B12X_KEYS+=("B12X_TURBO_ATTN")
+  if [[ "$B12X_TURBO_ATTN" == "1" ]]; then
+    echo "[WARN] Forwarding B12X_TURBO_ATTN=1 (NON-LOSSLESS FP8 MMA paged attention; verify KLD/quality on your prompts)."
+  fi
+fi
+if [[ -n "$B12X_COMPILE_WORKERS" ]]; then
+  ENV_ARGS+=(--setenv="B12X_COMPILE_WORKERS=$B12X_COMPILE_WORKERS")
+  SELECTED_B12X_KEYS+=("B12X_COMPILE_WORKERS")
+fi
+
+# Collect unselected execution vars + any ambient B12X_* in the systemd user manager to clear via UnsetEnvironment=.
+AMBIENT_SYS_ENV="$(systemctl --user show-environment 2>/dev/null || true)"
+UNSET_ENV_LIST="$(python3 - "$AMBIENT_SYS_ENV" ${SELECTED_B12X_KEYS[@]+"${SELECTED_B12X_KEYS[@]}"} <<'PY'
+import sys
+ambient_text = sys.argv[1]
+selected = set(sys.argv[2:])
+unset_vars = {"PYTORCH_CUDA_ALLOC_CONF"}
+known_exec = {
+    "B12X_SM120_CONSUMER_PDL",
+    "B12X_SM120_DSMEM_SPLIT",
+    "B12X_TC_GEMV_DSMEM_SPLIT",
+    "B12X_TURBO_ATTN",
+}
+unset_vars.update(known_exec - selected)
+for line in ambient_text.splitlines():
+    if "=" not in line:
+        continue
+    k = line.split("=", 1)[0].strip()
+    if k.startswith("B12X_") and k not in selected:
+        unset_vars.add(k)
+print(" ".join(sorted(unset_vars)))
+PY
+)"
+if [[ -n "$UNSET_ENV_LIST" ]]; then
+  ENV_ARGS+=(--property="UnsetEnvironment=$UNSET_ENV_LIST")
 fi
 
 LOG_FILE="$FLARE_ROOT/export-${RECORD_KEY}.log"

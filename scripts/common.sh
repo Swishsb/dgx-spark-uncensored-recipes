@@ -171,7 +171,11 @@ RECIPES_REF="${RECIPES_REF:-main}"
 HYPERFLARE_PR_NUMBERS="${HYPERFLARE_PR_NUMBERS:-}"
 RECIPES_PR_NUMBERS="${RECIPES_PR_NUMBERS:-}"
 FLARE_MODE="${FLARE_MODE:-OPT1}"
-FLARE_MEMORY_LIMIT="${FLARE_MEMORY_LIMIT:-110G}"
+# Rust build flags for flare-cli (--profile dist adds thin LTO + codegen-units=1; set FLARE_RUSTFLAGS="" to disable -C target-cpu=native).
+FLARE_RUSTFLAGS="${FLARE_RUSTFLAGS--C target-cpu=native}"
+# Memory limit at serve time: empty = HyperFlare auto/greedy (retains automatic ~8 GiB host/OS reserve and maximizes KV cache on clean 119.7 GiB GB10).
+# Avoid fixed numeric limits like 110G unless explicitly needed (numeric limits zero out helios unified_reserve/device_headroom); use relative reserves like -10G for extra host cushion.
+FLARE_MEMORY_LIMIT="${FLARE_MEMORY_LIMIT:-}"
 FLARE_SCHEDULER_POLICY="${FLARE_SCHEDULER_POLICY:-balanced}"
 case "$FLARE_SCHEDULER_POLICY" in
   balanced|throughput|interactive) ;;
@@ -184,20 +188,26 @@ FLARE_AUTOTUNE_EFFORT="${FLARE_AUTOTUNE_EFFORT:-audit}"
 FLARE_LOCK_GPU_CLOCKS="${FLARE_LOCK_GPU_CLOCKS:-0}"
 FLARE_MAX_CONCURRENCY="${FLARE_MAX_CONCURRENCY:-4}"
 FLARE_IMAGE_CONCURRENCY="${FLARE_IMAGE_CONCURRENCY:-2}"
-# Speculative token capacity (default 64; raise to 128 when exporting FLARE_MAX_CONCURRENCY=16..32).
+# Speculative token capacity (default 64; raise to 128 when exporting FLARE_MAX_CONCURRENCY=16..32; set 12 for dedicated C=1 Glimmer k=11).
 FLARE_SPEC_TOKEN_CAPACITY="${FLARE_SPEC_TOKEN_CAPACITY:-64}"
-# Glimmer packed-verification graph budget (empty = upstream default 16; e.g. 32 at C=16..32).
+# Glimmer packed-verification graph budget (empty = upstream default 16; e.g. 32 at C=16..32, 16 at C=1).
 FLARE_SPEC_GRAPH_BUDGET="${FLARE_SPEC_GRAPH_BUDGET:-}"
-# Reclaim 8 SMs reserved for GPU KV codec on GB10 R580 (NVIDIA/hyperflare-inference#1302):
+# Also capture MTP-disabled (W=1) execution graphs so serve-time draft tokens = 0 works for genuine target-only A/B baselines (0|1).
+FLARE_INCLUDE_NO_MTP="${FLARE_INCLUDE_NO_MTP:-0}"
+# Reclaim KV-codec SMs on 48-SM GB10 (NVIDIA/hyperflare-inference#1302):
 #   auto (enable when installed ignition supports --no-gpu-kv-codec) | 1/on | 0/off.
 FLARE_NO_GPU_KV_CODEC="${FLARE_NO_GPU_KV_CODEC:-auto}"
-# Serve-time KV codec / UMA extend settings (passed when supported by flare run):
+# Serve-time KV codec / UMA extend / prefix-cache host memory (passed when supported by flare run):
 #   off keeps GPU KV codec off so it never competes for SMs on 48-SM GB10.
 FLARE_LOSSLESS_KV_COMPRESSION="${FLARE_LOSSLESS_KV_COMPRESSION:-off}"
 FLARE_KV_CACHE_EXTEND="${FLARE_KV_CACHE_EXTEND:-}"
+# Warm host memory for prefix checkpoints (e.g. 8G, 1.5G, 8GiB, or 0; empty = flare default).
+FLARE_PREFIX_CACHE_MEMORY="${FLARE_PREFIX_CACHE_MEMORY:-}"
 # Lossless Nano export speedups (auto = enable when supported by installed hyperflare-recipes)
 FLARE_LM_HEAD_QUANT="${FLARE_LM_HEAD_QUANT:-auto}"
 FLARE_EXPERT_SCALE_COMPRESSION="${FLARE_EXPERT_SCALE_COMPRESSION:-auto}"
+# Nano speculative draft depth (decoupled from Glimmer; NANO_FLARE_DRAFT_TOKENS falls back to legacy MTP_DRAFT_TOKENS, then mode default 5/3/7).
+NANO_FLARE_DRAFT_TOKENS="${NANO_FLARE_DRAFT_TOKENS:-}"
 # Track whether user explicitly passed DRAFT_HEAD_QUANT (default nvfp4 is auto-omitted when Nano drafts=0).
 _DRAFT_HEAD_QUANT_EXPLICIT=0
 if [[ -n "${DRAFT_HEAD_QUANT+x}" ]]; then
@@ -212,6 +222,8 @@ NANO_MIXED_PREFILL="${NANO_MIXED_PREFILL:-0}"
 # Nano LocalSpark lossless draft-only local window (empty = off; integer >= 16, e.g. 256):
 #   Replaces paged MTP KV & draft DSA indexer scans (-17.96% KV page size; incompatible with packed/mixed prefill).
 NANO_MTP_LOCAL_WINDOW="${NANO_MTP_LOCAL_WINDOW:-}"
+# Nano opt-in --no-stream-overlap (0 = default overlap, 1 = serialize branches to A/B reclaiming up to sm_count//4 SMs on TP1).
+NANO_NO_STREAM_OVERLAP="${NANO_NO_STREAM_OVERLAP:-0}"
 # Glimmer HyperFlare defaults (#588; parallel DFlash-2 supports up to 15 drafts).
 # bf16 KV matches the checkpoint's unquantized KV (kv_cache_quant_algo=null) and fits 1M ctx in ~13.9 GB on 128 GB Spark;
 # set GLIMMER_KV_DTYPE=fp8 for opt-in 2x-denser FP8 KV cache.
@@ -242,8 +254,29 @@ GLIMMER_CORE_RECORD="${GLIMMER_CORE_RECORD:-}"
 FLARE_SERVE_MAX_CONCURRENCY="${FLARE_SERVE_MAX_CONCURRENCY:-}"
 NANO_SERVE_MAX_CONCURRENCY="${NANO_SERVE_MAX_CONCURRENCY:-}"
 GLIMMER_SERVE_MAX_CONCURRENCY="${GLIMMER_SERVE_MAX_CONCURRENCY:-}"
+# Serve-time speculative draft override (no re-export; empty = use exported core's recorded draft count).
+# Use FLARE_SERVE_DRAFT_TOKENS with hyperflare-start.sh; use NANO_SERVE_DRAFT_TOKENS / GLIMMER_SERVE_DRAFT_TOKENS with llama-swap-start.sh.
+FLARE_SERVE_DRAFT_TOKENS="${FLARE_SERVE_DRAFT_TOKENS:-}"
+NANO_SERVE_DRAFT_TOKENS="${NANO_SERVE_DRAFT_TOKENS:-}"
+GLIMMER_SERVE_DRAFT_TOKENS="${GLIMMER_SERVE_DRAFT_TOKENS:-}"
 # Adaptive verification at serve time: auto (default: honor exported core, which is adaptive-on) | 1/on | 0/off (--no-mtp-adaptive-verification).
 FLARE_MTP_ADAPTIVE_VERIFICATION="${FLARE_MTP_ADAPTIVE_VERIFICATION:-auto}"
+
+# Allowlisted FlashInfer b12x export env vars forwarded through systemd-run --user (empty = upstream defaults;
+# unselected & ambient systemd B12X_* vars are explicitly sanitized via UnsetEnvironment=):
+#   100% lossless Blackwell SM12x kernel toggles (hashed into Ignition AOT cache & canonical core manifests):
+#     B12X_SM120_CONSUMER_PDL=1    -> hardware PDL launch overlap on unpromoted GEMV/DSA/Stream-K ops (0-bit math change)
+#     B12X_SM120_DSMEM_SPLIT=1     -> enable 8-CTA DSMEM split-K clusters when live occupancy/SM partition allows
+#     B12X_TC_GEMV_DSMEM_SPLIT=1   -> per-op TC GEMV DSMEM split-K override
+#   Opt-in NON-LOSSLESS toggle (FP8 MMA paged attention; verify KLD before use):
+#     B12X_TURBO_ATTN=1
+#   Build parallelism knob (does not alter exported core identity; note: kernel cache dirs are configured via [paths] kernel_cache in ~/.config/flare/config.toml):
+#     B12X_COMPILE_WORKERS=<N>
+B12X_SM120_CONSUMER_PDL="${B12X_SM120_CONSUMER_PDL:-}"
+B12X_SM120_DSMEM_SPLIT="${B12X_SM120_DSMEM_SPLIT:-}"
+B12X_TC_GEMV_DSMEM_SPLIT="${B12X_TC_GEMV_DSMEM_SPLIT:-}"
+B12X_TURBO_ATTN="${B12X_TURBO_ATTN:-}"
+B12X_COMPILE_WORKERS="${B12X_COMPILE_WORKERS:-}"
 
 # Host CPU pinning for systemd --user services (HyperFlare & llama-swap):
 #   auto   = detect ARM Cortex-X925 P-cores (implementer 0x41, part 0xd85) on GB10 to avoid A725 E-core migrations
@@ -394,6 +427,99 @@ PY
   esac
 }
 
+# Resolve flare binary: explicit FLARE_BIN > recorded $FLARE_ROOT/flare-bin.path > target/dist/flare > legacy target/release/flare.
+_resolve_flare_bin() {
+  if [[ -n "${FLARE_BIN:-}" ]]; then
+    printf '%s' "$FLARE_BIN"
+    return 0
+  fi
+  if [[ -f "$FLARE_ROOT/flare-bin.path" ]]; then
+    local recorded
+    recorded="$(head -n 1 "$FLARE_ROOT/flare-bin.path" | tr -d '\r\n')"
+    if [[ -n "$recorded" && -x "$recorded" ]]; then
+      printf '%s' "$recorded"
+      return 0
+    fi
+  fi
+  if [[ -x "$FLARE_ROOT/hyperflare/flare-cli/target/dist/flare" ]]; then
+    printf '%s' "$FLARE_ROOT/hyperflare/flare-cli/target/dist/flare"
+  elif [[ -x "$FLARE_ROOT/hyperflare/flare-cli/target/release/flare" ]]; then
+    printf '%s' "$FLARE_ROOT/hyperflare/flare-cli/target/release/flare"
+  else
+    printf '%s' "$FLARE_ROOT/hyperflare/flare-cli/target/dist/flare"
+  fi
+}
+
+# Normalize optional b12x boolean toggle (matches flashinfer b12x parse_pdl_env: 0/1/true/false/yes/no/on/off).
+_norm_b12x_bool() {
+  local raw="$1" name="$2"
+  if [[ -z "$raw" ]]; then
+    return 0
+  fi
+  local lower
+  lower="$(printf '%s' "$raw" | tr '[:upper:]' '[:lower:]')"
+  case "$lower" in
+    1|true|yes|on)  printf '1' ;;
+    0|false|no|off) printf '0' ;;
+    *)
+      echo "ERROR: Invalid ${name}='${raw}' (expected 0/1/true/false/yes/no/on/off)." >&2
+      return 1
+      ;;
+  esac
+}
+
+# Validate FLARE_PREFIX_CACHE_MEMORY matching upstream selene/src/offload.rs parse_size (e.g. 0, 8G, 1.5G, 8GiB, 512M; rejects 8Gi, 1.5, 1.5B).
+_validate_prefix_cache_memory() {
+  local val="$1"
+  [[ -n "$val" ]] || return 0
+  python3 - "$val" <<'PY'
+import sys
+text = sys.argv[1].strip()
+end = 0
+while end < len(text) and (text[end].isdigit() or text[end] == "."):
+    end += 1
+num, suffix = text[:end], text[end:].strip()
+if not num or num.count(".") > 1 or num == ".":
+    sys.stderr.write(f"ERROR: Invalid FLARE_PREFIX_CACHE_MEMORY='{sys.argv[1]}' (expected size like 8G, 1.5G, 8GiB, 512M, or 0).\n")
+    sys.exit(1)
+if suffix:
+    unit = suffix[0].upper()
+    tail = suffix[1:]
+    if tail not in ("", "b", "B", "ib", "iB", "Ib", "IB"):
+        sys.stderr.write(f"ERROR: Invalid FLARE_PREFIX_CACHE_MEMORY='{sys.argv[1]}' (unsupported suffix '{suffix}'; use K/M/G/T with optional B or iB, e.g. 8G or 8GiB).\n")
+        sys.exit(1)
+    if unit == "B":
+        if tail != "":
+            sys.stderr.write(f"ERROR: Invalid FLARE_PREFIX_CACHE_MEMORY='{sys.argv[1]}' (unsupported suffix '{suffix}').\n")
+            sys.exit(1)
+        shift = 0
+    elif unit in ("K", "M", "G", "T"):
+        shift = {"K": 10, "M": 20, "G": 30, "T": 40}[unit]
+    else:
+        sys.stderr.write(f"ERROR: Invalid FLARE_PREFIX_CACHE_MEMORY='{sys.argv[1]}' (unsupported unit '{unit}').\n")
+        sys.exit(1)
+else:
+    shift = 0
+if shift == 0 and "." in num:
+    sys.stderr.write(f"ERROR: Invalid FLARE_PREFIX_CACHE_MEMORY='{sys.argv[1]}' (fractional values require K/M/G/T unit).\n")
+    sys.exit(1)
+PY
+}
+
+_prefix_cache_memory_is_positive() {
+  local val="$1"
+  [[ -n "$val" ]] || return 1
+  python3 - "$val" <<'PY'
+import sys
+text = sys.argv[1].strip()
+end = 0
+while end < len(text) and (text[end].isdigit() or text[end] == "."):
+    end += 1
+num = text[:end]
+sys.exit(0 if float(num) > 0.0 else 1)
+PY
+}
+
 # Validate FLARE_KV_CACHE_EXTEND against upstream helios/src/runtime_core/limits.rs & memory.rs.
 _validate_kv_cache_extend() {
   local val="$1"
@@ -440,7 +566,7 @@ PY
 # Check whether EXTRA_FLARE_ARGS (or a given prefix-cache memory size) configures a prefix-cache offload tier.
 _has_prefix_cache_offload_tier() {
   local extra="${1:-}" prefix_mem="${2:-}"
-  if [[ -n "$prefix_mem" && "$prefix_mem" != "0" ]]; then
+  if [[ -n "$prefix_mem" ]] && _prefix_cache_memory_is_positive "$prefix_mem"; then
     return 0
   fi
   if [[ -n "$extra" ]]; then
@@ -661,9 +787,9 @@ _nano_mode_default_k() {
 _nano_export_draft_tokens() {
   local def_k k
   def_k="$(_nano_mode_default_k)" || return 1
-  k="${MTP_DRAFT_TOKENS:-$def_k}"
+  k="${NANO_FLARE_DRAFT_TOKENS:-${MTP_DRAFT_TOKENS:-$def_k}}"
   if ! _is_uint "$k" || (( k > 7 )); then
-    echo "ERROR: Invalid Nano draft token count '$k' (expected canonical integer 0..7)." >&2
+    echo "ERROR: Invalid Nano draft token count '$k' (expected canonical integer 0..7 in NANO_FLARE_DRAFT_TOKENS / MTP_DRAFT_TOKENS)." >&2
     return 1
   fi
   printf '%s' "$k"
@@ -788,8 +914,18 @@ _flare_effective_nano_expert_scale() {
 # Build canonical JSON manifest of all export-affecting inputs (hashed into the core record key so distinct exports never collide).
 _flare_core_manifest_json() {
   local model="$1"
-  local eff_no_gpu_kv
+  local eff_no_gpu_kv pdl_norm dsmem_norm gemv_dsmem_norm
   eff_no_gpu_kv="$(_flare_effective_no_gpu_kv_codec)" || return 1
+  pdl_norm="$(_norm_b12x_bool "$B12X_SM120_CONSUMER_PDL" "B12X_SM120_CONSUMER_PDL")" || return 1
+  dsmem_norm="$(_norm_b12x_bool "$B12X_SM120_DSMEM_SPLIT" "B12X_SM120_DSMEM_SPLIT")" || return 1
+  gemv_dsmem_norm="$(_norm_b12x_bool "$B12X_TC_GEMV_DSMEM_SPLIT" "B12X_TC_GEMV_DSMEM_SPLIT")" || return 1
+  case "$B12X_TURBO_ATTN" in
+    ""|0|1) ;;
+    *)
+      echo "ERROR: Invalid B12X_TURBO_ATTN='$B12X_TURBO_ATTN' (expected empty, 0, or 1)." >&2
+      return 1
+      ;;
+  esac
   if [[ "$model" == "nano" ]]; then
     local nano_k eff_lmh eff_esc eff_dhead chunk
     nano_k="$(_nano_export_draft_tokens)" || return 1
@@ -804,15 +940,22 @@ _flare_core_manifest_json() {
     python3 - \
       "$NANO_HF_REPO" "$NANO_HF_REVISION" "$NANO_MODEL_DIR" \
       "$FLARE_MODE" "$nano_k" "$eff_dhead" "$eff_lmh" "$eff_esc" \
-      "$NANO_MOE_W2_COMPACT" "$NANO_DENSE_QUANT" "$NANO_PACKED_PREFILL" "$NANO_MIXED_PREFILL" "$NANO_MTP_LOCAL_WINDOW" \
-      "$FLARE_MAX_CONCURRENCY" "$FLARE_IMAGE_CONCURRENCY" "$chunk" "$FLARE_SPEC_TOKEN_CAPACITY" \
-      "$FLARE_AUTOTUNE_EFFORT" "$FLARE_LOCK_GPU_CLOCKS" "$eff_no_gpu_kv" <<'PY'
+      "$NANO_MOE_W2_COMPACT" "$NANO_DENSE_QUANT" "$NANO_PACKED_PREFILL" "$NANO_MIXED_PREFILL" "$NANO_MTP_LOCAL_WINDOW" "$NANO_NO_STREAM_OVERLAP" \
+      "$FLARE_MAX_CONCURRENCY" "$FLARE_IMAGE_CONCURRENCY" "$chunk" "$FLARE_SPEC_TOKEN_CAPACITY" "$FLARE_INCLUDE_NO_MTP" \
+      "$FLARE_AUTOTUNE_EFFORT" "$FLARE_LOCK_GPU_CLOCKS" "$eff_no_gpu_kv" \
+      "$pdl_norm" "$dsmem_norm" "$gemv_dsmem_norm" "$B12X_TURBO_ATTN" <<'PY'
 import json, sys
 (hf_repo, hf_rev, model_dir, mode, k, dhead, lmh, esc,
- w2c, dense, packed, mixed, mtpw, max_c, img_c, chunk, cap,
- autotune, lock_clk, no_gpu_kv) = sys.argv[1:]
+ w2c, dense, packed, mixed, mtpw, noso, max_c, img_c, chunk, cap, inc_nomtp,
+ autotune, lock_clk, no_gpu_kv, pdl, dsmem, gdsmem, turbo) = sys.argv[1:]
 k_i = int(k)
-lossless_target = (mode == "OPT1" and dense == "" and w2c in ("", "e4m1"))
+turbo_on = (turbo == "1")
+lossless_target = (mode == "OPT1" and dense == "" and w2c in ("", "e4m1") and not turbo_on)
+b12x_env = {}
+if pdl != "": b12x_env["B12X_SM120_CONSUMER_PDL"] = pdl
+if dsmem != "": b12x_env["B12X_SM120_DSMEM_SPLIT"] = dsmem
+if gdsmem != "": b12x_env["B12X_TC_GEMV_DSMEM_SPLIT"] = gdsmem
+if turbo_on: b12x_env["B12X_TURBO_ATTN"] = "1"
 obj = {
     "schema": 1,
     "model": "nano",
@@ -829,15 +972,17 @@ obj = {
     "packed_prefill": packed == "1",
     "mixed_prefill": mixed == "1",
     "mtp_local_window": int(mtpw) if mtpw.isdigit() else None,
+    "no_stream_overlap": noso == "1",
     "language_model_only": False,
     "max_concurrency": int(max_c),
     "image_concurrency": int(img_c),
     "prefill_chunk_size": int(chunk),
     "spec_token_capacity": int(cap),
-    "include_no_mtp": False,
+    "include_no_mtp": inc_nomtp == "1",
     "autotune_effort": autotune,
     "lock_gpu_clocks": lock_clk == "1",
     "no_gpu_kv_codec": (True if no_gpu_kv == "1" else (False if no_gpu_kv == "0" else "auto")),
+    "b12x_env": b12x_env,
     "lossless_target": lossless_target,
     "lossless_kv": True,
 }
@@ -852,14 +997,21 @@ PY
       "$GLIMMER_KV_DTYPE" "$glimmer_k" \
       "$GLIMMER_ASSISTANT_REPO" "$GLIMMER_ASSISTANT_REVISION" "$GLIMMER_ASSISTANT_DIR" \
       "$GLIMMER_DRAFT_HEAD_QUANT" "$GLIMMER_DRAFT_BODY_QUANT" "$FLARE_SPEC_GRAPH_BUDGET" \
-      "$FLARE_LANGUAGE_MODEL_ONLY" "$FLARE_MAX_CONCURRENCY" "$FLARE_IMAGE_CONCURRENCY" "$chunk" "$FLARE_SPEC_TOKEN_CAPACITY" \
-      "$FLARE_AUTOTUNE_EFFORT" "$FLARE_LOCK_GPU_CLOCKS" "$eff_no_gpu_kv" <<'PY'
+      "$FLARE_LANGUAGE_MODEL_ONLY" "$FLARE_MAX_CONCURRENCY" "$FLARE_IMAGE_CONCURRENCY" "$chunk" "$FLARE_SPEC_TOKEN_CAPACITY" "$FLARE_INCLUDE_NO_MTP" \
+      "$FLARE_AUTOTUNE_EFFORT" "$FLARE_LOCK_GPU_CLOCKS" "$eff_no_gpu_kv" \
+      "$pdl_norm" "$dsmem_norm" "$gemv_dsmem_norm" "$B12X_TURBO_ATTN" <<'PY'
 import json, sys
 (hf_repo, hf_rev, model_dir, kv_dtype, k, asst_repo, asst_rev, asst_dir,
- dhead, dbody, gbudget, text_only, max_c, img_c, chunk, cap,
- autotune, lock_clk, no_gpu_kv) = sys.argv[1:]
+ dhead, dbody, gbudget, text_only, max_c, img_c, chunk, cap, inc_nomtp,
+ autotune, lock_clk, no_gpu_kv, pdl, dsmem, gdsmem, turbo) = sys.argv[1:]
 k_i = int(k)
 is_text = text_only == "1"
+turbo_on = (turbo == "1")
+b12x_env = {}
+if pdl != "": b12x_env["B12X_SM120_CONSUMER_PDL"] = pdl
+if dsmem != "": b12x_env["B12X_SM120_DSMEM_SPLIT"] = dsmem
+if gdsmem != "": b12x_env["B12X_TC_GEMV_DSMEM_SPLIT"] = gdsmem
+if turbo_on: b12x_env["B12X_TURBO_ATTN"] = "1"
 obj = {
     "schema": 1,
     "model": "glimmer",
@@ -879,11 +1031,12 @@ obj = {
     "image_concurrency": None if is_text else int(img_c),
     "prefill_chunk_size": int(chunk),
     "spec_token_capacity": int(cap),
-    "include_no_mtp": False,
+    "include_no_mtp": inc_nomtp == "1",
     "autotune_effort": autotune,
     "lock_gpu_clocks": lock_clk == "1",
     "no_gpu_kv_codec": (True if no_gpu_kv == "1" else (False if no_gpu_kv == "0" else "auto")),
-    "lossless_target": True,
+    "b12x_env": b12x_env,
+    "lossless_target": not turbo_on,
     "lossless_kv": kv_dtype == "bf16",
 }
 print(json.dumps(obj, sort_keys=True, separators=(",", ":")))
@@ -910,7 +1063,7 @@ _flare_core_record_key_for() {
 # Legacy baseline key compatibility (pre-manifest records such as core-nano-OPT1.path / core-glimmer-fp8.path).
 _flare_legacy_baseline_key_for() {
   local model="$1"
-  if [[ "$FLARE_MAX_CONCURRENCY" != "4" || "$FLARE_IMAGE_CONCURRENCY" != "2" || "$FLARE_SPEC_TOKEN_CAPACITY" != "64" || "$FLARE_AUTOTUNE_EFFORT" != "audit" || "$FLARE_LOCK_GPU_CLOCKS" != "0" || "$FLARE_LANGUAGE_MODEL_ONLY" != "0" || -n "$FLARE_PREFILL_CHUNK_SIZE" ]]; then
+  if [[ "$FLARE_MAX_CONCURRENCY" != "4" || "$FLARE_IMAGE_CONCURRENCY" != "2" || "$FLARE_SPEC_TOKEN_CAPACITY" != "64" || "$FLARE_INCLUDE_NO_MTP" != "0" || "$FLARE_AUTOTUNE_EFFORT" != "audit" || "$FLARE_LOCK_GPU_CLOCKS" != "0" || "$FLARE_LANGUAGE_MODEL_ONLY" != "0" || -n "$FLARE_PREFILL_CHUNK_SIZE" || -n "$B12X_SM120_CONSUMER_PDL" || -n "$B12X_SM120_DSMEM_SPLIT" || -n "$B12X_TC_GEMV_DSMEM_SPLIT" || "$B12X_TURBO_ATTN" == "1" ]]; then
     return 1
   fi
   if [[ "$FLARE_NO_GPU_KV_CODEC" != "auto" && "$FLARE_NO_GPU_KV_CODEC" != "0" && "$FLARE_NO_GPU_KV_CODEC" != "off" ]]; then
@@ -920,7 +1073,7 @@ _flare_legacy_baseline_key_for() {
     local def_k k
     def_k="$(_nano_mode_default_k)" || return 1
     k="$(_nano_export_draft_tokens)" || return 1
-    if [[ "$NANO_HF_REPO" != "OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored" || -n "$NANO_HF_REVISION" || "$k" != "$def_k" || "$DRAFT_HEAD_QUANT" != "nvfp4" || "$FLARE_LM_HEAD_QUANT" != "auto" || "$FLARE_EXPERT_SCALE_COMPRESSION" != "auto" || -n "$NANO_MOE_W2_COMPACT" || -n "$NANO_DENSE_QUANT" || "$NANO_PACKED_PREFILL" != "0" || "$NANO_MIXED_PREFILL" != "0" || -n "$NANO_MTP_LOCAL_WINDOW" ]]; then
+    if [[ "$NANO_HF_REPO" != "OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored" || -n "$NANO_HF_REVISION" || "$k" != "$def_k" || "$DRAFT_HEAD_QUANT" != "nvfp4" || "$FLARE_LM_HEAD_QUANT" != "auto" || "$FLARE_EXPERT_SCALE_COMPRESSION" != "auto" || -n "$NANO_MOE_W2_COMPACT" || -n "$NANO_DENSE_QUANT" || "$NANO_PACKED_PREFILL" != "0" || "$NANO_MIXED_PREFILL" != "0" || -n "$NANO_MTP_LOCAL_WINDOW" || "$NANO_NO_STREAM_OVERLAP" != "0" ]]; then
       return 1
     fi
     printf 'nano-%s' "$FLARE_MODE"

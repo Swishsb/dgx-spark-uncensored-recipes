@@ -237,7 +237,7 @@ if [[ -r "${THP_DIR}/enabled" && -r "${THP_DIR}/defrag" ]]; then
   fi
 fi
 
-FLARE_BIN_CHECK="${FLARE_BIN:-$FLARE_ROOT/hyperflare/flare-cli/target/release/flare}"
+FLARE_BIN_CHECK="$(_resolve_flare_bin)"
 if [[ -x "$FLARE_BIN_CHECK" ]]; then
   ok "HyperFlare binary built: ${FLARE_BIN_CHECK} (run '${FLARE_BIN_CHECK} doctor' for full THP/host preflight)"
 fi
@@ -339,8 +339,32 @@ PY
   fi
   if [[ -r /proc/uptime ]]; then
     UPTIME_DAYS="$(awk '{printf "%d", $1/86400}' /proc/uptime 2>/dev/null || echo 0)"
-    if [[ "$UPTIME_DAYS" =~ ^[0-9]+$ ]] && (( UPTIME_DAYS >= 7 )); then
+    if [[ "$UPTIME_DAYS" =~ ^[0-9]+$ ]] && (( 10#$UPTIME_DAYS >= 7 )); then
       warn "Host uptime is ${UPTIME_DAYS} days — if prefill speed has drifted down after warm reboots/long uptime, a full AC cold boot restores full GB10 prefill speed (dgx-spark-playbooks#127)."
+    fi
+  fi
+
+  # 6. R615/R620 CoherentGPUMemoryMode=numa check (NVIDIA Forum #389131: default/driver mode can cause 22 MB/s load stalls and ~9x slower first inference on GB10).
+  NVIDIA_PARAMS_FILE="${NVIDIA_PARAMS_FILE:-/proc/driver/nvidia/params}"
+  if [[ "${DRIVER_MAJOR:-}" =~ ^[0-9]+$ ]] && (( 10#$DRIVER_MAJOR >= 615 )) && [[ -r "$NVIDIA_PARAMS_FILE" ]]; then
+    COHERENT_MODE="$(awk '/^CoherentGPUMemoryMode:[[:space:]]*/ { sub(/^CoherentGPUMemoryMode:[[:space:]]*/, ""); gsub(/["[:space:]]/, ""); print; exit }' "$NVIDIA_PARAMS_FILE" 2>/dev/null || true)"
+    if [[ "$COHERENT_MODE" == "numa" ]]; then
+      ok "NVIDIA CoherentGPUMemoryMode: numa (optimal for R615+/R620 GB10 UMA)"
+    else
+      warn "Driver ${DRIVER_VER} (>= 615) has CoherentGPUMemoryMode='${COHERENT_MODE:-default}' (not 'numa') — can cause 22 MB/s load stalls and slow first inference on DGX Spark (NVIDIA Forum #389131). Fix: echo 'options nvidia NVreg_CoherentGPUMemoryMode=numa' | sudo tee /etc/modprobe.d/99-coherent-numa.conf && sudo update-initramfs -u && sudo reboot"
+    fi
+  fi
+
+  # 7. vm.swappiness check on 128 GB unified memory.
+  VM_SWAPPINESS_FILE="${VM_SWAPPINESS_FILE:-/proc/sys/vm/swappiness}"
+  if [[ -r "$VM_SWAPPINESS_FILE" ]]; then
+    SWAPPINESS="$(tr -d '[:space:]' < "$VM_SWAPPINESS_FILE" 2>/dev/null || true)"
+    if _is_uint "$SWAPPINESS"; then
+      if (( SWAPPINESS > 10 )); then
+        warn "vm.swappiness=${SWAPPINESS} (> 10) on 128 GB UMA — high swappiness can prematurely swap host pages under large LLM + KV cache pressure. Consider: echo 'vm.swappiness=1' | sudo tee /etc/sysctl.d/99-spark-uma.conf && sudo sysctl --system"
+      else
+        ok "vm.swappiness=${SWAPPINESS} (<= 10, UMA-friendly)"
+      fi
     fi
   fi
 fi
