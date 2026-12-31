@@ -163,7 +163,7 @@ print(d.get("merge_commit_sha") or "")
         exit 1
       fi
       echo "  -> Fetching ${gh_repo} PR #${_pr}..."
-      git fetch origin "pull/${_pr}/head:refs/remotes/origin/pr-${_pr}"
+      git fetch origin "+pull/${_pr}/head:refs/remotes/origin/pr-${_pr}"
       if _pr_already_present "$_pr" 0; then
         echo "  -> Skipping PR #${_pr}: already present in the current tree (no-op)."
         continue
@@ -209,7 +209,12 @@ _merge_upstream_prs "$FLARE_ROOT/recipes" "local-inference-lab/hyperflare-recipe
   export FLASHINFER_BUILD_NO_PIP=1
   if [[ "$HYPERFLARE_REF" == "main" && "$RECIPES_REF" == "main" ]]; then
     if [[ -x .venv/bin/python && -f scripts/dev_env.py ]]; then
-      .venv/bin/python scripts/dev_env.py upgrade
+      if [[ -n "$HYPERFLARE_PR_NUMBERS" ]]; then
+        # Upgrade flashinfer only so we don't compile upstream flare-heliopause twice before linking local PRs below.
+        .venv/bin/python scripts/dev_env.py upgrade --flashinfer
+      else
+        .venv/bin/python scripts/dev_env.py upgrade
+      fi
     else
       uv sync --extra test
     fi
@@ -219,7 +224,11 @@ _merge_upstream_prs "$FLARE_ROOT/recipes" "local-inference-lab/hyperflare-recipe
   fi
   # When HYPERFLARE_REF is pinned or local HYPERFLARE_PR_NUMBERS were merged (e.g. #1302 --no-gpu-kv-codec),
   # link ignition + flare-heliopause from the local hyperflare checkout into the recipes venv.
-  if [[ ( "$HYPERFLARE_REF" != "main" || -n "$HYPERFLARE_PR_NUMBERS" ) && -x .venv/bin/python && -f scripts/dev_env.py ]]; then
+  if [[ "$HYPERFLARE_REF" != "main" || -n "$HYPERFLARE_PR_NUMBERS" ]]; then
+    if [[ ! -x .venv/bin/python || ! -f scripts/dev_env.py ]]; then
+      echo "ERROR: Cannot link local hyperflare checkout ($FLARE_ROOT/hyperflare): .venv/bin/python or scripts/dev_env.py is missing." >&2
+      exit 1
+    fi
     .venv/bin/python scripts/dev_env.py link --no-sync --flare "$FLARE_ROOT/hyperflare"
   fi
 )

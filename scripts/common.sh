@@ -148,7 +148,7 @@ HYPERFLARE_REF="${HYPERFLARE_REF:-main}"
 RECIPES_REF="${RECIPES_REF:-main}"
 # Optional space/comma-separated upstream PR numbers to merge locally (default: empty = pure main).
 # Already-merged PRs are skipped as a no-op so older lists such as "543 631 630" keep working.
-# Example: HYPERFLARE_PR_NUMBERS="1302" adds --no-gpu-kv-codec (+8 SMs on GB10 R580).
+# Example: HYPERFLARE_PR_NUMBERS="1302" adds --no-gpu-kv-codec (reclaims 8 KV-codec SMs on R580/CUDA 13.0 or 2 SMs on R595+/CUDA 13.1+).
 HYPERFLARE_PR_NUMBERS="${HYPERFLARE_PR_NUMBERS:-}"
 RECIPES_PR_NUMBERS="${RECIPES_PR_NUMBERS:-}"
 FLARE_MODE="${FLARE_MODE:-OPT1}"
@@ -213,9 +213,9 @@ FLARE_SERVE_MAX_CONCURRENCY="${FLARE_SERVE_MAX_CONCURRENCY:-}"
 FLARE_MTP_ADAPTIVE_VERIFICATION="${FLARE_MTP_ADAPTIVE_VERIFICATION:-auto}"
 
 # Host CPU pinning for systemd --user services (HyperFlare & llama-swap):
-#   auto = detect ARM Cortex-X925 P-cores (CPU part 0xd85) on GB10 to avoid A725 E-core migrations (+6.8-7.5% lossless)
-#   off  = disable CPUAffinity pinning
-#   <list> = explicit systemd CPUAffinity spec (e.g. "5-9" or "0-9")
+#   auto   = detect ARM Cortex-X925 P-cores (implementer 0x41, part 0xd85) on GB10 to avoid A725 E-core migrations
+#   off    = disable CPUAffinity pinning
+#   <list> = explicit systemd CPUAffinity spec (e.g. "5-9,15-19" for all 10 GB10 X925 P-cores, or "5-9")
 SPARK_CPU_AFFINITY="${SPARK_CPU_AFFINITY:-auto}"
 
 # Opt-in vLLM Nightly knobs. Empty keeps current start.sh defaults.
@@ -223,35 +223,48 @@ VLLM_MAX_NUM_BATCHED_TOKENS="${VLLM_MAX_NUM_BATCHED_TOKENS:-}"
 # vLLM --linear-backend override (replaces removed VLLM_NVFP4_GEMM_BACKEND env var in vllm:nightly).
 VLLM_LINEAR_BACKEND="${VLLM_LINEAR_BACKEND:-${VLLM_NVFP4_GEMM_BACKEND:-}}"
 
-# Detect Cortex-X925 P-core CPU list on NVIDIA GB10 (ARM part 0xd85) for lossless CPU pinning.
+# Detect ARM Cortex-X925 P-core CPU list on NVIDIA GB10 (implementer 0x41, part 0xd85 vs A725 0xd87) for lossless CPU pinning.
 _detect_spark_pcores() {
   if [[ ! -r /proc/cpuinfo ]]; then
     return 0
   fi
   python3 - <<'PY' 2>/dev/null || true
 cpu = None
+impl = None
+part = None
 pcores = []
 ecores = []
+
+def flush():
+    if cpu is not None and impl == "0x41":
+        if part == "0xd85":
+            pcores.append(cpu)
+        elif part == "0xd87":
+            ecores.append(cpu)
+
 with open("/proc/cpuinfo", "r", encoding="utf-8", errors="replace") as f:
     for raw in f:
         line = raw.strip()
         if not line:
-            cpu = None
+            flush()
+            cpu = impl = part = None
             continue
         if ":" not in line:
             continue
         k, v = [x.strip() for x in line.split(":", 1)]
         if k == "processor":
+            flush()
+            impl = part = None
             try:
                 cpu = int(v)
             except ValueError:
                 cpu = None
-        elif k == "CPU part" and cpu is not None:
+        elif k == "CPU implementer":
+            impl = v.lower()
+        elif k == "CPU part":
             part = v.lower()
-            if part == "0xd85":
-                pcores.append(cpu)
-            elif part == "0xd87":
-                ecores.append(cpu)
+flush()
+
 if pcores and ecores:
     pcores = sorted(set(pcores))
     ranges = []
@@ -269,15 +282,15 @@ PY
 
 _resolve_cpu_affinity() {
   case "$SPARK_CPU_AFFINITY" in
-    ""|off|0|none)
+    ""|off|none)
       return 0
       ;;
     auto)
       _detect_spark_pcores
       ;;
     *)
-      if [[ ! "$SPARK_CPU_AFFINITY" =~ ^[0-9]+([-,][0-9]+)*$ ]]; then
-        echo "ERROR: Invalid SPARK_CPU_AFFINITY='$SPARK_CPU_AFFINITY' (expected auto, off, or CPU list like '5-9' or '0-9')." >&2
+      if [[ ! "$SPARK_CPU_AFFINITY" =~ ^[0-9]+(-[0-9]+)?(,[0-9]+(-[0-9]+)?)*$ ]]; then
+        echo "ERROR: Invalid SPARK_CPU_AFFINITY='$SPARK_CPU_AFFINITY' (expected auto, off, or CPU list like '5-9,15-19' or '5-9')." >&2
         return 1
       fi
       printf '%s' "$SPARK_CPU_AFFINITY"

@@ -56,6 +56,17 @@ case "$FLARE_LOSSLESS_KV_COMPRESSION" in
     exit 1
     ;;
 esac
+if [[ -n "$FLARE_KV_CACHE_EXTEND" ]]; then
+  case "$FLARE_KV_CACHE_EXTEND" in
+    off|auto|ram) ;;
+    *)
+      if [[ ! "$FLARE_KV_CACHE_EXTEND" =~ ^[0-9]+[kKmMgG]?$ ]]; then
+        echo "ERROR: Invalid FLARE_KV_CACHE_EXTEND='$FLARE_KV_CACHE_EXTEND' (expected off, auto, ram, or token count like 512k/2M)." >&2
+        exit 1
+      fi
+      ;;
+  esac
+fi
 
 PIN_CPUS="$(_resolve_cpu_affinity)"
 
@@ -115,6 +126,24 @@ if [[ -z "$EFFECTIVE_SERVE_CONCURRENCY" && -z "${FLARE_PACKAGE:-}" && -f "$MODE_
   fi
 fi
 
+# Probe supported flare run flags BEFORE stopping any live service.
+FLARE_PASS_KV_CODEC=""
+FLARE_PASS_KV_EXTEND=""
+if [[ -n "$FLARE_LOSSLESS_KV_COMPRESSION" || -n "$FLARE_KV_CACHE_EXTEND" ]]; then
+  FLARE_RUN_HELP="$("$FLARE_BIN" run --help 2>&1 || true)"
+  if [[ -n "$FLARE_LOSSLESS_KV_COMPRESSION" ]] && printf '%s\n' "$FLARE_RUN_HELP" | grep -Fq -- "--lossless-kv-compression"; then
+    FLARE_PASS_KV_CODEC="$FLARE_LOSSLESS_KV_COMPRESSION"
+  fi
+  if [[ -n "$FLARE_KV_CACHE_EXTEND" ]]; then
+    if printf '%s\n' "$FLARE_RUN_HELP" | grep -Fq -- "--kv-cache-extend"; then
+      FLARE_PASS_KV_EXTEND="$FLARE_KV_CACHE_EXTEND"
+    else
+      echo "ERROR: FLARE_KV_CACHE_EXTEND='$FLARE_KV_CACHE_EXTEND' requested --kv-cache-extend, but installed flare does not support it." >&2
+      exit 1
+    fi
+  fi
+fi
+
 # Stop any existing HyperFlare service first (makes model switching 1 command)
 for svc in "$FLARE_SERVICE" "nemochonk-hyperflare"; do
   systemctl --user stop "${svc}.service" >/dev/null 2>&1 || true
@@ -150,19 +179,11 @@ if [[ "$FLARE_MTP_ADAPTIVE_VERIFICATION" == "1" || "$FLARE_MTP_ADAPTIVE_VERIFICA
 elif [[ "$FLARE_MTP_ADAPTIVE_VERIFICATION" == "0" || "$FLARE_MTP_ADAPTIVE_VERIFICATION" == "off" ]]; then
   CMD+=(--no-mtp-adaptive-verification)
 fi
-if [[ -n "$FLARE_LOSSLESS_KV_COMPRESSION" || -n "$FLARE_KV_CACHE_EXTEND" ]]; then
-  FLARE_RUN_HELP="$("$FLARE_BIN" run --help 2>&1 || true)"
-  if [[ -n "$FLARE_LOSSLESS_KV_COMPRESSION" ]] && printf '%s\n' "$FLARE_RUN_HELP" | grep -Fq -- "--lossless-kv-compression"; then
-    CMD+=(--lossless-kv-compression "$FLARE_LOSSLESS_KV_COMPRESSION")
-  fi
-  if [[ -n "$FLARE_KV_CACHE_EXTEND" ]]; then
-    if printf '%s\n' "$FLARE_RUN_HELP" | grep -Fq -- "--kv-cache-extend"; then
-      CMD+=(--kv-cache-extend "$FLARE_KV_CACHE_EXTEND")
-    else
-      echo "ERROR: FLARE_KV_CACHE_EXTEND='$FLARE_KV_CACHE_EXTEND' requested --kv-cache-extend, but installed flare does not support it." >&2
-      exit 1
-    fi
-  fi
+if [[ -n "$FLARE_PASS_KV_CODEC" ]]; then
+  CMD+=(--lossless-kv-compression "$FLARE_PASS_KV_CODEC")
+fi
+if [[ -n "$FLARE_PASS_KV_EXTEND" ]]; then
+  CMD+=(--kv-cache-extend "$FLARE_PASS_KV_EXTEND")
 fi
 
 # Local development-signed cores require explicit publisher approval on unattended

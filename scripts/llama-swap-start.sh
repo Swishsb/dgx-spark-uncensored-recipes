@@ -159,6 +159,17 @@ case "$FLARE_LOSSLESS_KV_COMPRESSION" in
     exit 1
     ;;
 esac
+if [[ -n "$FLARE_KV_CACHE_EXTEND" ]]; then
+  case "$FLARE_KV_CACHE_EXTEND" in
+    off|auto|ram) ;;
+    *)
+      if [[ ! "$FLARE_KV_CACHE_EXTEND" =~ ^[0-9]+[kKmMgG]?$ ]]; then
+        echo "ERROR: Invalid FLARE_KV_CACHE_EXTEND='$FLARE_KV_CACHE_EXTEND' (expected off, auto, ram, or token count like 512k/2M)." >&2
+        exit 1
+      fi
+      ;;
+  esac
+fi
 
 # Probe supported flare run flags once before generating llama-swap.yaml.
 FLARE_PASS_KV_CODEC=""

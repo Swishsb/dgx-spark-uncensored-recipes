@@ -163,6 +163,8 @@ def one_stream(stream_idx=0):
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", "replace")
         raise SystemExit(f"ERROR: HTTP {exc.code} from chat completions: {detail[:500]}") from exc
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise SystemExit(f"ERROR: Request failed on stream {stream_idx + 1}: {exc}") from exc
     t1 = time.perf_counter()
     total = max(t1 - t0, 1e-6)
     saw_first_token = ttft is not None
@@ -206,8 +208,8 @@ def one_batch():
     with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as pool:
         futs = [pool.submit(one_stream, idx) for idx in range(concurrency)]
         results = [f.result() for f in futs]
-    t_batch1 = time.perf_counter()
-    wall = max(t_batch1 - t_batch0, 1e-6)
+    t_end_max = max(r["t_end"] for r in results)
+    wall = max(t_end_max - t_batch0, 1e-6)
     ttfts = [r["ttft_ms"] for r in results if isinstance(r["ttft_ms"], float)]
     decs = [r["decode_tok_s"] for r in results if isinstance(r["decode_tok_s"], float)]
     e2es = [r["e2e_tok_s"] for r in results if isinstance(r["e2e_tok_s"], float)]
@@ -217,7 +219,7 @@ def one_batch():
     first_ts = [r["t_first"] for r in results if isinstance(r["t_first"], float)]
     agg_dec = None
     if total_comp is not None and len(first_ts) == concurrency and total_comp > concurrency:
-        dec_wall = t_batch1 - min(first_ts)
+        dec_wall = t_end_max - min(first_ts)
         if dec_wall > 0:
             agg_dec = (total_comp - concurrency) / dec_wall
     return {

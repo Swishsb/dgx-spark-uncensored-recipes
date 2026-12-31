@@ -233,20 +233,27 @@ if [[ -x "$FLARE_BIN_CHECK" ]]; then
 fi
 
 # DGX Spark GB10 OS / Hardware lossless performance checks (preventing silent 25-60% slowdowns).
+DETECTED_PCORES="$(_detect_spark_pcores)"
 IS_GB10=0
-if [[ "$ARCH" == "aarch64" || "$ARCH" == "arm64" ]] || [[ "${GPU_NAME:-}" == *GB10* ]]; then
+if [[ "${GPU_NAME:-}" == *GB10* ]] || { [[ -z "${GPU_NAME:-}" ]] && [[ -n "$DETECTED_PCORES" ]]; }; then
   IS_GB10=1
 fi
 
 if (( IS_GB10 == 1 )); then
   echo "=== DGX Spark GB10 Hardware/OS Health Checks ==="
 
-  # 1. Cortex-X925 P-core detection (ARM part 0xd85 vs A725 E-core 0xd87).
-  DETECTED_PCORES="$(_detect_spark_pcores)"
+  # 1. Cortex-X925 P-core detection (ARM implementer 0x41, part 0xd85 vs A725 E-core 0xd87).
   if [[ -n "$DETECTED_PCORES" ]]; then
-    ok "Cortex-X925 P-cores detected: CPUs ${DETECTED_PCORES} (SPARK_CPU_AFFINITY=${SPARK_CPU_AFFINITY}; prevents A725 E-core migration)"
+    case "$SPARK_CPU_AFFINITY" in
+      ""|off|none)
+        ok "Cortex-X925 P-cores detected: CPUs ${DETECTED_PCORES} (SPARK_CPU_AFFINITY=${SPARK_CPU_AFFINITY:-off}; pinning disabled)"
+        ;;
+      *)
+        ok "Cortex-X925 P-cores detected: CPUs ${DETECTED_PCORES} (SPARK_CPU_AFFINITY=${SPARK_CPU_AFFINITY}; avoids A725 E-core migration)"
+        ;;
+    esac
   else
-    warn "Could not distinguish Cortex-X925 P-cores from /proc/cpuinfo (set SPARK_CPU_AFFINITY=5-9 manually if on GB10, or SPARK_CPU_AFFINITY=off)"
+    warn "Could not distinguish Cortex-X925 P-cores from /proc/cpuinfo (set SPARK_CPU_AFFINITY=5-9,15-19 manually on GB10, or SPARK_CPU_AFFINITY=off)"
   fi
 
   # 2. Chrony rtcsync EC stuck-clock check (NVIDIA Forum #391208: UEFI SetTime EC mailbox collision can latch GB10 clocks to 500-850 MHz).
@@ -257,34 +264,34 @@ if (( IS_GB10 == 1 )); then
     fi
   done
   if (( ${#CHRONY_RTCSYNC_HITS[@]} > 0 )); then
-    warn "chrony 'rtcsync' is enabled in ${CHRONY_RTCSYNC_HITS[*]} — on GB10/DGX Spark this can trigger EC clock latch to 500-850 MHz (NVIDIA Forum #391208). Comment out 'rtcsync' and restart chrony; if clocks are already latched low, do a full AC power-off (30s unplugged)."
+    warn "chrony 'rtcsync' is enabled in ${CHRONY_RTCSYNC_HITS[*]} — on GB10/DGX Spark this can trigger EC clock latch to 500-850 MHz under load (NVIDIA Forum #391208). Comment out 'rtcsync' and restart chrony; if clocks are already latched low, do a full AC power-off (30s unplugged)."
   elif [[ -f /etc/chrony/chrony.conf || -f /etc/chrony.conf ]]; then
     ok "chrony rtcsync check: not enabled (safe from GB10 EC clock-latch bug #391208)"
   fi
 
-  # 3. Live GPU graphics clock ceiling check (detect latched low clocks).
+  # 3. Live GPU graphics clock check (note: clocks.max.graphics is VBIOS max; EC latch #391208 appears as 500-850 MHz current clock under load).
   if command -v nvidia-smi >/dev/null 2>&1; then
-    MAX_GR_CLK="$(nvidia-smi --query-gpu=clocks.max.graphics --format=csv,noheader,nounits 2>/dev/null | head -n1 | tr -d '[:space:]' || true)"
-    CUR_GR_CLK="$(nvidia-smi --query-gpu=clocks.current.graphics --format=csv,noheader,nounits 2>/dev/null | head -n1 | tr -d '[:space:]' || true)"
-    if [[ "$MAX_GR_CLK" =~ ^[0-9]+$ ]]; then
-      if (( MAX_GR_CLK < 1500 )); then
-        warn "GPU max graphics clock reported as ${MAX_GR_CLK} MHz (cur=${CUR_GR_CLK:-?} MHz) — abnormally low for GB10; check EC clock latch or static clock cap (full AC cold boot clears EC latch)."
-      else
-        ok "GPU graphics clock ceiling: max=${MAX_GR_CLK} MHz (current idle/active=${CUR_GR_CLK:-?} MHz)"
-      fi
+    CLK_LINE="$(nvidia-smi --query-gpu=clocks.max.graphics,clocks.current.graphics,utilization.gpu --format=csv,noheader,nounits 2>/dev/null | head -n1 || true)"
+    MAX_GR_CLK="$(printf '%s' "$CLK_LINE" | awk -F',' '{gsub(/[[:space:]]/, "", $1); print $1}')"
+    CUR_GR_CLK="$(printf '%s' "$CLK_LINE" | awk -F',' '{gsub(/[[:space:]]/, "", $2); print $2}')"
+    GPU_UTIL="$(printf '%s' "$CLK_LINE" | awk -F',' '{gsub(/[[:space:]]/, "", $3); print $3}')"
+    if [[ "$CUR_GR_CLK" =~ ^[0-9]+$ && "$GPU_UTIL" =~ ^[0-9]+$ ]] && (( GPU_UTIL >= 50 && CUR_GR_CLK < 1500 )); then
+      warn "GPU graphics clock is only ${CUR_GR_CLK} MHz at ${GPU_UTIL}% utilization (VBIOS max=${MAX_GR_CLK:-?} MHz) — likely GB10 EC clock latch (#391208) or a low static clock cap; full AC power-off clears EC latch."
+    elif [[ "$MAX_GR_CLK" =~ ^[0-9]+$ ]]; then
+      ok "GPU graphics clock: VBIOS max=${MAX_GR_CLK} MHz, current=${CUR_GR_CLK:-?} MHz at ${GPU_UTIL:-?}% util (note: EC clock latch #391208 only shows under load as 500-850 MHz)"
     fi
   fi
 
-  # 4. DGX OS 7.6 kernel 7.0.0-1019 regression & cma=128M kho=off cmdline check (NVIDIA Forum #383926).
+  # 4. DGX OS 7.6 kernel 7.0.0-1019 regression & cma=/kho=off cmdline check (NVIDIA Forum #383926).
   KREL="$(uname -r 2>/dev/null || true)"
   if [[ "$KREL" == 7.0.0-1019* ]]; then
     warn "Kernel ${KREL} detected (DGX OS 7.6 known slowdown, NVIDIA Forum #383926). Upgrade to 7.0.0-1025+ and add 'cma=128M kho=off' to kernel boot parameters."
   elif [[ "$KREL" == 7.0.0-*-nvidia* ]] && [[ -r /proc/cmdline ]]; then
     CMDLINE="$(cat /proc/cmdline 2>/dev/null || true)"
-    if [[ "$CMDLINE" != *"cma=128M"* || "$CMDLINE" != *"kho=off"* ]]; then
+    if [[ ! "$CMDLINE" =~ (^|[[:space:]])cma=[^[:space:]]+ || ! "$CMDLINE" =~ (^|[[:space:]])kho=off([[:space:]]|$) ]]; then
       warn "Kernel ${KREL} is missing 'cma=128M kho=off' in /proc/cmdline (recommended on DGX OS 7.6 / 7.0.0-nvidia kernels, NVIDIA Forum #383926)."
     else
-      ok "Kernel ${KREL} cmdline includes cma=128M kho=off"
+      ok "Kernel ${KREL} cmdline includes cma= and kho=off"
     fi
   elif [[ -n "$KREL" ]]; then
     ok "Kernel: ${KREL}"
@@ -294,12 +301,12 @@ if (( IS_GB10 == 1 )); then
   if command -v pgrep >/dev/null 2>&1 && pgrep -x sparkgov >/dev/null 2>&1; then
     ok "Dynamic thermal governor 'sparkgov' is active"
   else
-    ok "Tip: Optional Enntity/sparkgov dynamic 20 Hz thermal governor avoids static 2,200 MHz caps (+2-9% lossless under sustained load)"
+    ok "Tip: Optional Enntity/sparkgov dynamic 20 Hz thermal governor avoids static 2,200 MHz caps under sustained thermal load"
   fi
   if [[ -r /proc/uptime ]]; then
     UPTIME_DAYS="$(awk '{printf "%d", $1/86400}' /proc/uptime 2>/dev/null || echo 0)"
     if [[ "$UPTIME_DAYS" =~ ^[0-9]+$ ]] && (( UPTIME_DAYS >= 7 )); then
-      warn "Host uptime is ${UPTIME_DAYS} days — if prefill speed has drifted down 25-40% after warm reboots/long uptime, a full AC cold boot restores full GB10 prefill speed (dgx-spark-playbooks#127)."
+      warn "Host uptime is ${UPTIME_DAYS} days — if prefill speed has drifted down after warm reboots/long uptime, a full AC cold boot restores full GB10 prefill speed (dgx-spark-playbooks#127)."
     fi
   fi
 fi

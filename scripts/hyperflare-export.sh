@@ -421,6 +421,10 @@ else:
     fi
   fi
   if [[ -n "$FLARE_SPEC_GRAPH_BUDGET" ]]; then
+    if ! [[ "$DRAFT_TOKENS" =~ ^[0-9]+$ ]] || (( DRAFT_TOKENS < 1 )); then
+      echo "ERROR: FLARE_SPEC_GRAPH_BUDGET requires MTP_DRAFT_TOKENS / GLIMMER_FLARE_DRAFT_TOKENS >= 1 (got '$DRAFT_TOKENS')." >&2
+      exit 1
+    fi
     _require_export_flag "$GLIMMER_HELP" "--speculative-graph-budget" "FLARE_SPEC_GRAPH_BUDGET"
     EXPORT_ARGS+=(--speculative-graph-budget "$FLARE_SPEC_GRAPH_BUDGET")
   fi
@@ -442,12 +446,12 @@ else:
   echo "=== Exporting HyperFlare core (MODEL=glimmer, KV=$GLIMMER_KV_DTYPE, DFlash-2 drafts=$DRAFT_TOKENS, assistant=$(basename "$GLIMMER_ASSISTANT_DIR"), draft_head=${GLIMMER_DRAFT_HEAD_QUANT:-checkpoint}, draft_body=${GLIMMER_DRAFT_BODY_QUANT:-checkpoint}, max_conc=$FLARE_MAX_CONCURRENCY, spec_cap=$FLARE_SPEC_TOKEN_CAPACITY, graph_budget=${FLARE_SPEC_GRAPH_BUDGET:-default}, prefill_chunk=$PREFILL_CHUNK, text_only=$FLARE_LANGUAGE_MODEL_ONLY, Vision=$([[ "$FLARE_LANGUAGE_MODEL_ONLY" == "1" ]] && echo off || echo 50L), autotune=$FLARE_AUTOTUNE_EFFORT) ==="
 fi
 
-# Optional NVIDIA/hyperflare-inference#1302: reclaim 8 SMs reserved for GPU KV codec on GB10 R580.
+# Optional NVIDIA/hyperflare-inference#1302: reclaim KV-codec SMs (8 SMs on R580/CUDA 13.0, 2 SMs on R595+/CUDA 13.1+).
 if [[ "$FLARE_NO_GPU_KV_CODEC" != "0" && "$FLARE_NO_GPU_KV_CODEC" != "off" ]]; then
   IGNITION_EXPORT_HELP="$("$IGNITION_BIN" export --help 2>&1 || true)"
   if printf '%s\n' "$IGNITION_EXPORT_HELP" | grep -Fq -- "--no-gpu-kv-codec"; then
     EXPORT_ARGS+=(--no-gpu-kv-codec)
-    echo "[INFO] Enabling --no-gpu-kv-codec (#1302: reclaims 8 KV-codec SMs on 48-SM GB10)."
+    echo "[INFO] Enabling --no-gpu-kv-codec (#1302: reclaims KV-codec SMs — 8 SMs on R580/CUDA 13.0 or 2 SMs on R595+/CUDA 13.1+)."
   elif [[ "$FLARE_NO_GPU_KV_CODEC" == "1" || "$FLARE_NO_GPU_KV_CODEC" == "on" ]]; then
     echo "ERROR: FLARE_NO_GPU_KV_CODEC=$FLARE_NO_GPU_KV_CODEC requested --no-gpu-kv-codec, but installed ignition does not support it." >&2
     echo "       Rebuild with: HYPERFLARE_PR_NUMBERS=1302 ./scripts/hyperflare-build.sh  (or once #1302 lands on upstream main)." >&2
