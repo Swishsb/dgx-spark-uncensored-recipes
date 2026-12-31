@@ -24,15 +24,10 @@ if ! systemctl --user show-environment >/dev/null 2>&1; then
   exit 1
 fi
 
-# Enforce mutual exclusion with vLLM container on shared 128 GB unified memory.
-if [[ "${FORCE:-0}" != "1" ]] && command -v docker >/dev/null 2>&1; then
-  for cname in "$CONTAINER_NAME" "nemochonk-nano-vllm" "spark-vllm-glimmer"; do
-    if docker inspect -f '{{.State.Running}}' "$cname" 2>/dev/null | grep -qx "true"; then
-      echo "ERROR: vLLM container '$cname' is currently running. Stop it first with ./scripts/stop.sh (or set FORCE=1)." >&2
-      exit 1
-    fi
-  done
-fi
+# Enforce mutual exclusion with all other GPU engines on shared 128 GB unified memory.
+_assert_no_other_engines llama-swap
+
+PIN_CPUS="$(_resolve_cpu_affinity)"
 
 # Resolve exported HyperFlare cores & recorded speculative draft counts.
 _read_record() {
@@ -62,6 +57,7 @@ if [[ "$NANO_REC_K" =~ ^[0-9]+$ ]]; then
 else
   NANO_K="$NANO_DEFAULT_K"
 fi
+NANO_REC_CONC="$(_read_record "$FLARE_ROOT/core-${NANO_KEY}.concurrency")"
 
 GLIMMER_KEY="$(_flare_core_record_key_for glimmer)"
 GLIMMER_CORE="$(_read_record "$FLARE_ROOT/core-${GLIMMER_KEY}.path")"
@@ -74,6 +70,7 @@ if [[ "$GLIMMER_REC_K" =~ ^[0-9]+$ ]]; then
 else
   GLIMMER_K="$GLIMMER_FLARE_DRAFT_TOKENS"
 fi
+GLIMMER_REC_CONC="$(_read_record "$FLARE_ROOT/core-${GLIMMER_KEY}.concurrency")"
 
 if [[ -z "$NANO_CORE" && -z "$GLIMMER_CORE" ]]; then
   echo "ERROR: No exported HyperFlare cores found under $FLARE_ROOT." >&2
@@ -155,6 +152,31 @@ if [[ -n "$FLARE_SERVE_MAX_CONCURRENCY" ]]; then
     exit 1
   fi
 fi
+case "$FLARE_LOSSLESS_KV_COMPRESSION" in
+  ""|off|cpu|gpu) ;;
+  *)
+    echo "ERROR: Unknown FLARE_LOSSLESS_KV_COMPRESSION='$FLARE_LOSSLESS_KV_COMPRESSION' (expected empty, off, cpu, or gpu)." >&2
+    exit 1
+    ;;
+esac
+
+# Probe supported flare run flags once before generating llama-swap.yaml.
+FLARE_PASS_KV_CODEC=""
+FLARE_PASS_KV_EXTEND=""
+if [[ -n "$FLARE_LOSSLESS_KV_COMPRESSION" || -n "$FLARE_KV_CACHE_EXTEND" ]]; then
+  FLARE_RUN_HELP="$("$FLARE_BIN" run --help 2>&1 || true)"
+  if [[ -n "$FLARE_LOSSLESS_KV_COMPRESSION" ]] && printf '%s\n' "$FLARE_RUN_HELP" | grep -Fq -- "--lossless-kv-compression"; then
+    FLARE_PASS_KV_CODEC="$FLARE_LOSSLESS_KV_COMPRESSION"
+  fi
+  if [[ -n "$FLARE_KV_CACHE_EXTEND" ]]; then
+    if printf '%s\n' "$FLARE_RUN_HELP" | grep -Fq -- "--kv-cache-extend"; then
+      FLARE_PASS_KV_EXTEND="$FLARE_KV_CACHE_EXTEND"
+    else
+      echo "ERROR: FLARE_KV_CACHE_EXTEND='$FLARE_KV_CACHE_EXTEND' requested --kv-cache-extend, but installed flare does not support it." >&2
+      exit 1
+    fi
+  fi
+fi
 
 # Stop any running HyperFlare or previous llama-swap services first
 for svc in "$LLAMA_SWAP_SERVICE" "$FLARE_SERVICE" "nemochonk-hyperflare"; do
@@ -201,6 +223,8 @@ FLARE_SCHEDULER_POLICY="$FLARE_SCHEDULER_POLICY" \
 FLARE_MEMORY_LIMIT="$FLARE_MEMORY_LIMIT" \
 FLARE_SERVE_MAX_CONCURRENCY="$FLARE_SERVE_MAX_CONCURRENCY" \
 FLARE_MTP_ADAPTIVE_VERIFICATION="$FLARE_MTP_ADAPTIVE_VERIFICATION" \
+FLARE_PASS_KV_CODEC="$FLARE_PASS_KV_CODEC" \
+FLARE_PASS_KV_EXTEND="$FLARE_PASS_KV_EXTEND" \
 FLARE_LANGUAGE_MODEL_ONLY="$FLARE_LANGUAGE_MODEL_ONLY" \
 DEV_FP="$DEV_FP" \
 EXTRA_FLARE_ARGS="${EXTRA_FLARE_ARGS:-}" \
@@ -211,9 +235,11 @@ PRELOAD_ID="$PRELOAD_ID" \
 NANO_CORE="$NANO_CORE" \
 NANO_SERVED_NAME="$NANO_SERVED_NAME" \
 NANO_K="$NANO_K" \
+NANO_REC_CONC="$NANO_REC_CONC" \
 GLIMMER_CORE="$GLIMMER_CORE" \
 GLIMMER_SERVED_NAME="$GLIMMER_SERVED_NAME" \
 GLIMMER_K="$GLIMMER_K" \
+GLIMMER_REC_CONC="$GLIMMER_REC_CONC" \
 python3 - "$LLAMA_SWAP_CONFIG" <<'PYEOF'
 import json, os, shlex, sys
 
@@ -223,6 +249,8 @@ policy = os.environ["FLARE_SCHEDULER_POLICY"]
 mem_limit = os.environ.get("FLARE_MEMORY_LIMIT", "")
 serve_concurrency = os.environ.get("FLARE_SERVE_MAX_CONCURRENCY", "")
 adaptive_mode = os.environ.get("FLARE_MTP_ADAPTIVE_VERIFICATION", "auto")
+kv_codec = os.environ.get("FLARE_PASS_KV_CODEC", "")
+kv_extend = os.environ.get("FLARE_PASS_KV_EXTEND", "")
 text_only = os.environ.get("FLARE_LANGUAGE_MODEL_ONLY", "0") == "1"
 dev_fp = os.environ.get("DEV_FP", "")
 extra_args = shlex.split(os.environ.get("EXTRA_FLARE_ARGS", "")) if os.environ.get("EXTRA_FLARE_ARGS") else []
@@ -231,7 +259,7 @@ global_ttl = int(os.environ["LLAMA_SWAP_TTL"])
 has_api_key = os.environ.get("HAS_API_KEY") == "1"
 preload_id = os.environ.get("PRELOAD_ID", "")
 
-def build_cmd(core_path, served_name, drafts):
+def build_cmd(core_path, served_name, drafts, recorded_conc):
     parts = [
         flare_bin, "run", core_path,
         "--offline",
@@ -242,12 +270,19 @@ def build_cmd(core_path, served_name, drafts):
         "--scheduler-policy", policy,
         "--mtp-draft-tokens", str(drafts),
     ]
-    if serve_concurrency:
-        parts.extend(["--max-concurrency", serve_concurrency])
+    eff_conc = serve_concurrency
+    if not eff_conc and recorded_conc.isdigit() and int(recorded_conc) > 8:
+        eff_conc = recorded_conc
+    if eff_conc:
+        parts.extend(["--max-concurrency", eff_conc])
     if adaptive_mode in ("1", "on"):
         parts.append("--mtp-adaptive-verification")
     elif adaptive_mode in ("0", "off"):
         parts.append("--no-mtp-adaptive-verification")
+    if kv_codec:
+        parts.extend(["--lossless-kv-compression", kv_codec])
+    if kv_extend:
+        parts.extend(["--kv-cache-extend", kv_extend])
     if dev_fp:
         parts.extend(["--dangerously-approve-key", dev_fp, "--dangerously-accept-publisher", "local-development"])
     if mem_limit:
@@ -268,7 +303,7 @@ if os.environ.get("NANO_CORE"):
         os.environ["NANO_SERVED_NAME"],
         "Mistral 5 Nano 95B-A7B Uncensored (HyperFlare)",
         f"100% lossless native MXFP4/MXFP8/BF16, {nano_vision}, 1M context",
-        build_cmd(os.environ["NANO_CORE"], os.environ["NANO_SERVED_NAME"], os.environ["NANO_K"]),
+        build_cmd(os.environ["NANO_CORE"], os.environ["NANO_SERVED_NAME"], os.environ["NANO_K"], os.environ.get("NANO_REC_CONC", "")),
     ))
 if os.environ.get("GLIMMER_CORE"):
     glimmer_vision = "text-only" if text_only else "50L Vision"
@@ -276,7 +311,7 @@ if os.environ.get("GLIMMER_CORE"):
         os.environ["GLIMMER_SERVED_NAME"],
         "Muse Glimmer 1.5 30B NVFP4 Abliterated (HyperFlare)",
         f"QAT ModelOpt NVFP4, {glimmer_vision}, 5-layer DFlash-2 speculative decoding",
-        build_cmd(os.environ["GLIMMER_CORE"], os.environ["GLIMMER_SERVED_NAME"], os.environ["GLIMMER_K"]),
+        build_cmd(os.environ["GLIMMER_CORE"], os.environ["GLIMMER_SERVED_NAME"], os.environ["GLIMMER_K"], os.environ.get("GLIMMER_REC_CONC", "")),
     ))
 
 lines = [
@@ -334,6 +369,9 @@ SYSTEMD_PROPS=(
   --property=KillMode=control-group
   --setenv="HOME=$HOME"
 )
+if [[ -n "$PIN_CPUS" ]]; then
+  SYSTEMD_PROPS+=(--property="CPUAffinity=$PIN_CPUS")
+fi
 if [[ -n "$API_KEY" ]]; then
   SYSTEMD_PROPS+=(--property="EnvironmentFile=$LLAMA_SWAP_ENV_FILE")
 fi
@@ -342,7 +380,7 @@ echo "Starting llama-swap (${LLAMA_SWAP_SERVICE}.service)..."
 echo "  Config:  $LLAMA_SWAP_CONFIG"
 echo "  Listen:  http://${LISTEN_ADDR}/v1  (Web UI: http://${LISTEN_ADDR}/ui/)"
 echo "  Preload: ${PRELOAD_ID:-none (load on first request)}"
-echo "  TTL:     ${LLAMA_SWAP_TTL}s (0 = keep active model warm until swapped)"
+echo "  TTL:     ${LLAMA_SWAP_TTL}s (0 = keep active model warm until swapped), cpu_pin=${PIN_CPUS:-off}"
 
 systemd-run --user --unit="$LLAMA_SWAP_SERVICE" --collect \
   "${SYSTEMD_PROPS[@]}" \

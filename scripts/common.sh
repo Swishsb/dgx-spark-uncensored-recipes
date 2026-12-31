@@ -146,8 +146,10 @@ FLARE_ROOT="$(_abs_path "${FLARE_ROOT:-$HOME/dgx-spark-flare}")"
 FLARE_SERVICE="${FLARE_SERVICE:-spark-hyperflare}"
 HYPERFLARE_REF="${HYPERFLARE_REF:-main}"
 RECIPES_REF="${RECIPES_REF:-main}"
-# Optional space/comma-separated upstream hyperflare-recipes PR numbers to merge locally (default: empty = pure main).
+# Optional space/comma-separated upstream PR numbers to merge locally (default: empty = pure main).
 # Already-merged PRs are skipped as a no-op so older lists such as "543 631 630" keep working.
+# Example: HYPERFLARE_PR_NUMBERS="1302" adds --no-gpu-kv-codec (+8 SMs on GB10 R580).
+HYPERFLARE_PR_NUMBERS="${HYPERFLARE_PR_NUMBERS:-}"
 RECIPES_PR_NUMBERS="${RECIPES_PR_NUMBERS:-}"
 FLARE_MODE="${FLARE_MODE:-OPT1}"
 FLARE_MEMORY_LIMIT="${FLARE_MEMORY_LIMIT:-110G}"
@@ -163,9 +165,28 @@ FLARE_AUTOTUNE_EFFORT="${FLARE_AUTOTUNE_EFFORT:-audit}"
 FLARE_LOCK_GPU_CLOCKS="${FLARE_LOCK_GPU_CLOCKS:-0}"
 FLARE_MAX_CONCURRENCY="${FLARE_MAX_CONCURRENCY:-4}"
 FLARE_IMAGE_CONCURRENCY="${FLARE_IMAGE_CONCURRENCY:-2}"
+# Speculative token capacity (default 64; raise to 128 when exporting FLARE_MAX_CONCURRENCY=16..32).
+FLARE_SPEC_TOKEN_CAPACITY="${FLARE_SPEC_TOKEN_CAPACITY:-64}"
+# Glimmer packed-verification graph budget (empty = upstream default 16; e.g. 32 at C=16..32).
+FLARE_SPEC_GRAPH_BUDGET="${FLARE_SPEC_GRAPH_BUDGET:-}"
+# Reclaim 8 SMs reserved for GPU KV codec on GB10 R580 (NVIDIA/hyperflare-inference#1302):
+#   auto (enable when installed ignition supports --no-gpu-kv-codec) | 1/on | 0/off.
+FLARE_NO_GPU_KV_CODEC="${FLARE_NO_GPU_KV_CODEC:-auto}"
+# Serve-time KV codec / UMA extend settings (passed when supported by flare run):
+#   off keeps GPU KV codec off so it never competes for SMs on 48-SM GB10.
+FLARE_LOSSLESS_KV_COMPRESSION="${FLARE_LOSSLESS_KV_COMPRESSION:-off}"
+FLARE_KV_CACHE_EXTEND="${FLARE_KV_CACHE_EXTEND:-}"
 # Lossless Nano export speedups (auto = enable when supported by installed hyperflare-recipes)
 FLARE_LM_HEAD_QUANT="${FLARE_LM_HEAD_QUANT:-auto}"
 FLARE_EXPERT_SCALE_COMPRESSION="${FLARE_EXPERT_SCALE_COMPRESSION:-auto}"
+# Nano lossless multi-thread prefill packing (0 = off, 1 = enable; requires re-export):
+#   NANO_PACKED_PREFILL=1 (--packed-prefill, #609): batch concurrent short prompts in 1 pass.
+#   NANO_MIXED_PREFILL=1  (--mixed-prefill,  #610): pack 1 prompt chunk alongside active decode/verify lanes.
+NANO_PACKED_PREFILL="${NANO_PACKED_PREFILL:-0}"
+NANO_MIXED_PREFILL="${NANO_MIXED_PREFILL:-0}"
+# Nano LocalSpark lossless draft-only local window (empty = off; integer >= 16, e.g. 256):
+#   Replaces paged MTP KV & draft DSA indexer scans (-17.96% KV page size; incompatible with packed/mixed prefill).
+NANO_MTP_LOCAL_WINDOW="${NANO_MTP_LOCAL_WINDOW:-}"
 # Glimmer HyperFlare defaults (#588; parallel DFlash-2 supports up to 15 drafts)
 GLIMMER_KV_DTYPE="${GLIMMER_KV_DTYPE:-fp8}"
 GLIMMER_FLARE_DRAFT_TOKENS="${GLIMMER_FLARE_DRAFT_TOKENS:-11}"
@@ -185,15 +206,117 @@ NANO_DENSE_QUANT="${NANO_DENSE_QUANT:-}"
 # GLIMMER_DRAFT_HEAD_QUANT=nvfp4 (#805) is only for FP8/BF16-lm_head checkpoints (redundant on satellitedown/Meta NVFP4).
 GLIMMER_DRAFT_HEAD_QUANT="${GLIMMER_DRAFT_HEAD_QUANT:-}"
 GLIMMER_DRAFT_BODY_QUANT="${GLIMMER_DRAFT_BODY_QUANT:-}"
-# Serve-time load reduction. Empty = omit --max-concurrency (engine default).
+# Serve-time concurrency override (no re-export). Empty = auto (note: when an exported core has
+# concurrency > 8, hyperflare-start.sh passes that value explicitly to bypass flare run's GB10 C=8 auto-cap).
 FLARE_SERVE_MAX_CONCURRENCY="${FLARE_SERVE_MAX_CONCURRENCY:-}"
 # Adaptive verification at serve time: auto (default: honor exported core, which is adaptive-on) | 1/on | 0/off (--no-mtp-adaptive-verification).
 FLARE_MTP_ADAPTIVE_VERIFICATION="${FLARE_MTP_ADAPTIVE_VERIFICATION:-auto}"
+
+# Host CPU pinning for systemd --user services (HyperFlare & llama-swap):
+#   auto = detect ARM Cortex-X925 P-cores (CPU part 0xd85) on GB10 to avoid A725 E-core migrations (+6.8-7.5% lossless)
+#   off  = disable CPUAffinity pinning
+#   <list> = explicit systemd CPUAffinity spec (e.g. "5-9" or "0-9")
+SPARK_CPU_AFFINITY="${SPARK_CPU_AFFINITY:-auto}"
 
 # Opt-in vLLM Nightly knobs. Empty keeps current start.sh defaults.
 VLLM_MAX_NUM_BATCHED_TOKENS="${VLLM_MAX_NUM_BATCHED_TOKENS:-}"
 # vLLM --linear-backend override (replaces removed VLLM_NVFP4_GEMM_BACKEND env var in vllm:nightly).
 VLLM_LINEAR_BACKEND="${VLLM_LINEAR_BACKEND:-${VLLM_NVFP4_GEMM_BACKEND:-}}"
+
+# Detect Cortex-X925 P-core CPU list on NVIDIA GB10 (ARM part 0xd85) for lossless CPU pinning.
+_detect_spark_pcores() {
+  if [[ ! -r /proc/cpuinfo ]]; then
+    return 0
+  fi
+  python3 - <<'PY' 2>/dev/null || true
+cpu = None
+pcores = []
+ecores = []
+with open("/proc/cpuinfo", "r", encoding="utf-8", errors="replace") as f:
+    for raw in f:
+        line = raw.strip()
+        if not line:
+            cpu = None
+            continue
+        if ":" not in line:
+            continue
+        k, v = [x.strip() for x in line.split(":", 1)]
+        if k == "processor":
+            try:
+                cpu = int(v)
+            except ValueError:
+                cpu = None
+        elif k == "CPU part" and cpu is not None:
+            part = v.lower()
+            if part == "0xd85":
+                pcores.append(cpu)
+            elif part == "0xd87":
+                ecores.append(cpu)
+if pcores and ecores:
+    pcores = sorted(set(pcores))
+    ranges = []
+    start = prev = pcores[0]
+    for c in pcores[1:]:
+        if c == prev + 1:
+            prev = c
+        else:
+            ranges.append(f"{start}-{prev}" if start != prev else str(start))
+            start = prev = c
+    ranges.append(f"{start}-{prev}" if start != prev else str(start))
+    print(",".join(ranges))
+PY
+}
+
+_resolve_cpu_affinity() {
+  case "$SPARK_CPU_AFFINITY" in
+    ""|off|0|none)
+      return 0
+      ;;
+    auto)
+      _detect_spark_pcores
+      ;;
+    *)
+      if [[ ! "$SPARK_CPU_AFFINITY" =~ ^[0-9]+([-,][0-9]+)*$ ]]; then
+        echo "ERROR: Invalid SPARK_CPU_AFFINITY='$SPARK_CPU_AFFINITY' (expected auto, off, or CPU list like '5-9' or '0-9')." >&2
+        return 1
+      fi
+      printf '%s' "$SPARK_CPU_AFFINITY"
+      ;;
+  esac
+}
+
+# Enforce mutual exclusion across GPU inference engines on shared 128 GB unified memory.
+# Usage: _assert_no_other_engines <self_tag>   (self_tag: vllm | hyperflare | llama-swap)
+_assert_no_other_engines() {
+  local self="$1"
+  if [[ "${FORCE:-0}" == "1" ]]; then
+    return 0
+  fi
+  if [[ "$self" != "vllm" ]] && command -v docker >/dev/null 2>&1; then
+    local cname
+    for cname in "$CONTAINER_NAME" "nemochonk-nano-vllm" "spark-vllm-glimmer"; do
+      if docker inspect -f '{{.State.Running}}' "$cname" 2>/dev/null | grep -qx "true"; then
+        echo "ERROR: vLLM container '$cname' is currently running. Stop it first with ./scripts/stop.sh (or set FORCE=1)." >&2
+        return 1
+      fi
+    done
+  fi
+  if command -v systemctl >/dev/null 2>&1; then
+    if [[ "$self" != "llama-swap" ]] && systemctl --user is-active --quiet "${LLAMA_SWAP_SERVICE}.service" 2>/dev/null; then
+      echo "ERROR: llama-swap service '${LLAMA_SWAP_SERVICE}.service' is currently running. Stop it first with ./scripts/llama-swap-stop.sh (or set FORCE=1)." >&2
+      return 1
+    fi
+    if [[ "$self" != "hyperflare" && "$self" != "llama-swap" ]]; then
+      local svc
+      for svc in "$FLARE_SERVICE" "nemochonk-hyperflare"; do
+        if systemctl --user is-active --quiet "${svc}.service" 2>/dev/null; then
+          echo "ERROR: HyperFlare service '${svc}.service' is currently running. Stop it first with ./scripts/hyperflare-stop.sh (or set FORCE=1)." >&2
+          return 1
+        fi
+      done
+    fi
+  fi
+}
 
 _flare_core_record_key_for() {
   local model="$1"
@@ -205,6 +328,15 @@ _flare_core_record_key_for() {
     fi
     if [[ -n "$NANO_DENSE_QUANT" ]]; then
       key="${key}-dense-${NANO_DENSE_QUANT}"
+    fi
+    if [[ "$NANO_PACKED_PREFILL" == "1" ]]; then
+      key="${key}-packedpf"
+    fi
+    if [[ "$NANO_MIXED_PREFILL" == "1" ]]; then
+      key="${key}-mixedpf"
+    fi
+    if [[ -n "$NANO_MTP_LOCAL_WINDOW" ]]; then
+      key="${key}-mtpw-${NANO_MTP_LOCAL_WINDOW}"
     fi
   elif [[ "$model" == "glimmer" ]]; then
     key="glimmer-${GLIMMER_KV_DTYPE}"
@@ -219,6 +351,9 @@ _flare_core_record_key_for() {
     if [[ -n "$GLIMMER_DRAFT_BODY_QUANT" ]]; then
       key="${key}-dbody-${GLIMMER_DRAFT_BODY_QUANT}"
     fi
+    if [[ -n "$FLARE_SPEC_GRAPH_BUDGET" ]]; then
+      key="${key}-gbudget-${FLARE_SPEC_GRAPH_BUDGET}"
+    fi
   else
     echo "ERROR: _flare_core_record_key_for expected nano or glimmer, got '$model'." >&2
     return 1
@@ -228,6 +363,17 @@ _flare_core_record_key_for() {
   fi
   if [[ -n "$FLARE_PREFILL_CHUNK_SIZE" ]]; then
     key="${key}-chunk-${FLARE_PREFILL_CHUNK_SIZE}"
+  fi
+  if [[ "$FLARE_MAX_CONCURRENCY" != "4" ]]; then
+    key="${key}-c${FLARE_MAX_CONCURRENCY}"
+  fi
+  if [[ "$FLARE_SPEC_TOKEN_CAPACITY" != "64" ]]; then
+    key="${key}-cap${FLARE_SPEC_TOKEN_CAPACITY}"
+  fi
+  if [[ "$FLARE_NO_GPU_KV_CODEC" == "1" || "$FLARE_NO_GPU_KV_CODEC" == "on" ]]; then
+    key="${key}-nogpukv"
+  elif [[ "$FLARE_NO_GPU_KV_CODEC" == "0" || "$FLARE_NO_GPU_KV_CODEC" == "off" ]]; then
+    key="${key}-gpukv"
   fi
   printf '%s' "$key"
 }

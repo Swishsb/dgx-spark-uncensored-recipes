@@ -49,29 +49,28 @@ if [[ -n "$FLARE_SERVE_MAX_CONCURRENCY" ]]; then
     exit 1
   fi
 fi
+case "$FLARE_LOSSLESS_KV_COMPRESSION" in
+  ""|off|cpu|gpu) ;;
+  *)
+    echo "ERROR: Unknown FLARE_LOSSLESS_KV_COMPRESSION='$FLARE_LOSSLESS_KV_COMPRESSION' (expected empty, off, cpu, or gpu)." >&2
+    exit 1
+    ;;
+esac
+
+PIN_CPUS="$(_resolve_cpu_affinity)"
 
 if ! systemctl --user show-environment >/dev/null 2>&1; then
   echo "ERROR: systemd --user session is not reachable (check XDG_RUNTIME_DIR / DBus over SSH)." >&2
   exit 1
 fi
 
-# Enforce mutual exclusion with llama-swap and vLLM container on shared 128 GB unified memory.
-if [[ "${FORCE:-0}" != "1" ]] && systemctl --user is-active --quiet "${LLAMA_SWAP_SERVICE}.service" 2>/dev/null; then
-  echo "ERROR: llama-swap service '${LLAMA_SWAP_SERVICE}.service' is currently running. Stop it first with ./scripts/llama-swap-stop.sh (or set FORCE=1)." >&2
-  exit 1
-fi
-if [[ "${FORCE:-0}" != "1" ]] && command -v docker >/dev/null 2>&1; then
-  for cname in "$CONTAINER_NAME" "nemochonk-nano-vllm" "spark-vllm-glimmer"; do
-    if docker inspect -f '{{.State.Running}}' "$cname" 2>/dev/null | grep -qx "true"; then
-      echo "ERROR: vLLM container '$cname' is currently running. Stop it first with ./scripts/stop.sh (or set FORCE=1)." >&2
-      exit 1
-    fi
-  done
-fi
+# Enforce mutual exclusion with all other GPU engines on shared 128 GB unified memory.
+_assert_no_other_engines hyperflare
 
 FLARE_BIN="${FLARE_BIN:-$FLARE_ROOT/hyperflare/flare-cli/target/release/flare}"
 MODE_CORE_RECORD="$FLARE_ROOT/core-${RECORD_KEY}.path"
 MODE_MTP_RECORD="$FLARE_ROOT/core-${RECORD_KEY}.mtp"
+MODE_CONC_RECORD="$FLARE_ROOT/core-${RECORD_KEY}.concurrency"
 
 if [[ ! -x "$FLARE_BIN" ]]; then
   echo "ERROR: flare binary not found at $FLARE_BIN. Run ./scripts/hyperflare-build.sh first." >&2
@@ -107,6 +106,15 @@ if [[ -z "${MTP_DRAFT_TOKENS:-}" && -z "${FLARE_PACKAGE:-}" && -f "$MODE_MTP_REC
 fi
 DRAFT_TOKENS="${MTP_DRAFT_TOKENS:-$DEFAULT_K}"
 
+# Defeat flare run's DGX Spark unified_dedicated auto-cap (C=8) when the core was exported for C>8.
+EFFECTIVE_SERVE_CONCURRENCY="$FLARE_SERVE_MAX_CONCURRENCY"
+if [[ -z "$EFFECTIVE_SERVE_CONCURRENCY" && -z "${FLARE_PACKAGE:-}" && -f "$MODE_CONC_RECORD" ]]; then
+  RECORDED_CONC="$(head -n 1 "$MODE_CONC_RECORD" | tr -d '\r\n')"
+  if [[ "$RECORDED_CONC" =~ ^[0-9]+$ ]] && (( RECORDED_CONC > 8 )); then
+    EFFECTIVE_SERVE_CONCURRENCY="$RECORDED_CONC"
+  fi
+fi
+
 # Stop any existing HyperFlare service first (makes model switching 1 command)
 for svc in "$FLARE_SERVICE" "nemochonk-hyperflare"; do
   systemctl --user stop "${svc}.service" >/dev/null 2>&1 || true
@@ -134,13 +142,27 @@ CMD=(
   --scheduler-policy "$FLARE_SCHEDULER_POLICY"
   --mtp-draft-tokens "$DRAFT_TOKENS"
 )
-if [[ -n "$FLARE_SERVE_MAX_CONCURRENCY" ]]; then
-  CMD+=(--max-concurrency "$FLARE_SERVE_MAX_CONCURRENCY")
+if [[ -n "$EFFECTIVE_SERVE_CONCURRENCY" ]]; then
+  CMD+=(--max-concurrency "$EFFECTIVE_SERVE_CONCURRENCY")
 fi
 if [[ "$FLARE_MTP_ADAPTIVE_VERIFICATION" == "1" || "$FLARE_MTP_ADAPTIVE_VERIFICATION" == "on" ]]; then
   CMD+=(--mtp-adaptive-verification)
 elif [[ "$FLARE_MTP_ADAPTIVE_VERIFICATION" == "0" || "$FLARE_MTP_ADAPTIVE_VERIFICATION" == "off" ]]; then
   CMD+=(--no-mtp-adaptive-verification)
+fi
+if [[ -n "$FLARE_LOSSLESS_KV_COMPRESSION" || -n "$FLARE_KV_CACHE_EXTEND" ]]; then
+  FLARE_RUN_HELP="$("$FLARE_BIN" run --help 2>&1 || true)"
+  if [[ -n "$FLARE_LOSSLESS_KV_COMPRESSION" ]] && printf '%s\n' "$FLARE_RUN_HELP" | grep -Fq -- "--lossless-kv-compression"; then
+    CMD+=(--lossless-kv-compression "$FLARE_LOSSLESS_KV_COMPRESSION")
+  fi
+  if [[ -n "$FLARE_KV_CACHE_EXTEND" ]]; then
+    if printf '%s\n' "$FLARE_RUN_HELP" | grep -Fq -- "--kv-cache-extend"; then
+      CMD+=(--kv-cache-extend "$FLARE_KV_CACHE_EXTEND")
+    else
+      echo "ERROR: FLARE_KV_CACHE_EXTEND='$FLARE_KV_CACHE_EXTEND' requested --kv-cache-extend, but installed flare does not support it." >&2
+      exit 1
+    fi
+  fi
 fi
 
 # Local development-signed cores require explicit publisher approval on unattended
@@ -193,15 +215,22 @@ if [[ -n "${EXTRA_FLARE_ARGS:-}" ]]; then
   set +f
 fi
 
+SYSTEMD_PROPS=(
+  --property=LimitMEMLOCK=infinity
+  --setenv="HOME=$HOME"
+)
+if [[ -n "$PIN_CPUS" ]]; then
+  SYSTEMD_PROPS+=(--property="CPUAffinity=$PIN_CPUS")
+fi
+
 echo "Starting HyperFlare (${FLARE_SERVICE}.service)..."
 echo "  Model:   $MODEL ($RECORD_KEY) -> $SERVED_MODEL_NAME"
 echo "  Package: $PACKAGE"
-echo "  Config:  drafts=$DRAFT_TOKENS, mem=$FLARE_MEMORY_LIMIT, policy=$FLARE_SCHEDULER_POLICY, serve_concurrency=${FLARE_SERVE_MAX_CONCURRENCY:-auto}, adaptive_verify=$FLARE_MTP_ADAPTIVE_VERIFICATION"
+echo "  Config:  drafts=$DRAFT_TOKENS, mem=$FLARE_MEMORY_LIMIT, policy=$FLARE_SCHEDULER_POLICY, serve_concurrency=${EFFECTIVE_SERVE_CONCURRENCY:-auto}, adaptive_verify=$FLARE_MTP_ADAPTIVE_VERIFICATION, kv_codec=${FLARE_LOSSLESS_KV_COMPRESSION:-default}, cpu_pin=${PIN_CPUS:-off}"
 echo "  Listen:  http://${HOST}:${PORT}/v1"
 
 systemd-run --user --unit="$FLARE_SERVICE" --collect \
-  --property=LimitMEMLOCK=infinity \
-  --setenv="HOME=$HOME" \
+  "${SYSTEMD_PROPS[@]}" \
   "${CMD[@]}" >/dev/null
 
 CURL_AUTH=()
