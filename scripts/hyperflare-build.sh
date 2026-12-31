@@ -96,7 +96,7 @@ _merge_upstream_prs() {
       fi
 
       cherry="$(git cherry HEAD "$pr_ref" 2>/dev/null || true)"
-      if [[ -n "$cherry" ]] && ! printf '%s\n' "$cherry" | grep -q '^+'; then
+      if [[ -n "$cherry" ]] && ! grep -q '^+' <<< "$cherry"; then
         return 0
       fi
 

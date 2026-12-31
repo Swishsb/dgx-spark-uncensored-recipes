@@ -11,19 +11,13 @@ if [[ "$MODEL" == "all" ]]; then
   exit 1
 fi
 
-RECORD_KEY=""
 DEFAULT_K=""
+EXPLICIT_RECORD="$FLARE_CORE_RECORD"
 if [[ "$MODEL" == "nano" ]]; then
-  case "$FLARE_MODE" in
-    OPT1)  DEFAULT_K=5 ;;
-    OPT2a) DEFAULT_K=3 ;;
-    OPT3)  DEFAULT_K=7 ;;
-    *)
-      echo "ERROR: Unknown FLARE_MODE='$FLARE_MODE' (expected OPT1, OPT2a, or OPT3)." >&2
-      exit 1
-      ;;
-  esac
-  RECORD_KEY="$(_flare_core_record_key_for nano)"
+  DEFAULT_K="$(_nano_export_draft_tokens)"
+  if [[ -z "$EXPLICIT_RECORD" && -n "$NANO_CORE_RECORD" ]]; then
+    EXPLICIT_RECORD="$NANO_CORE_RECORD"
+  fi
 elif [[ "$MODEL" == "glimmer" ]]; then
   case "$GLIMMER_KV_DTYPE" in
     fp8|bf16) ;;
@@ -32,8 +26,10 @@ elif [[ "$MODEL" == "glimmer" ]]; then
       exit 1
       ;;
   esac
-  DEFAULT_K="$GLIMMER_FLARE_DRAFT_TOKENS"
-  RECORD_KEY="$(_flare_core_record_key_for glimmer)"
+  DEFAULT_K="$(_glimmer_export_draft_tokens)"
+  if [[ -z "$EXPLICIT_RECORD" && -n "$GLIMMER_CORE_RECORD" ]]; then
+    EXPLICIT_RECORD="$GLIMMER_CORE_RECORD"
+  fi
 fi
 
 case "$FLARE_MTP_ADAPTIVE_VERIFICATION" in
@@ -44,8 +40,8 @@ case "$FLARE_MTP_ADAPTIVE_VERIFICATION" in
     ;;
 esac
 if [[ -n "$FLARE_SERVE_MAX_CONCURRENCY" ]]; then
-  if [[ ! "$FLARE_SERVE_MAX_CONCURRENCY" =~ ^[0-9]+$ ]] || (( FLARE_SERVE_MAX_CONCURRENCY < 1 )); then
-    echo "ERROR: Invalid FLARE_SERVE_MAX_CONCURRENCY='$FLARE_SERVE_MAX_CONCURRENCY' (expected integer >= 1)." >&2
+  if ! _is_uint "$FLARE_SERVE_MAX_CONCURRENCY" || (( FLARE_SERVE_MAX_CONCURRENCY < 1 )); then
+    echo "ERROR: Invalid FLARE_SERVE_MAX_CONCURRENCY='$FLARE_SERVE_MAX_CONCURRENCY' (expected canonical integer >= 1)." >&2
     exit 1
   fi
 fi
@@ -56,16 +52,21 @@ case "$FLARE_LOSSLESS_KV_COMPRESSION" in
     exit 1
     ;;
 esac
-if [[ -n "$FLARE_KV_CACHE_EXTEND" ]]; then
-  case "$FLARE_KV_CACHE_EXTEND" in
-    off|auto|ram) ;;
-    *)
-      if [[ ! "$FLARE_KV_CACHE_EXTEND" =~ ^[0-9]+[kKmMgG]?$ ]]; then
-        echo "ERROR: Invalid FLARE_KV_CACHE_EXTEND='$FLARE_KV_CACHE_EXTEND' (expected off, auto, ram, or token count like 512k/2M)." >&2
-        exit 1
-      fi
-      ;;
-  esac
+_validate_kv_cache_extend "$FLARE_KV_CACHE_EXTEND"
+
+EXTRA_ARGS_ARR=()
+if [[ -n "${EXTRA_FLARE_ARGS:-}" ]]; then
+  while IFS= read -r -d '' _arg; do
+    EXTRA_ARGS_ARR+=("$_arg")
+  done < <(_split_extra_flare_args "$EXTRA_FLARE_ARGS")
+  unset _arg
+fi
+
+if [[ "$FLARE_LOSSLESS_KV_COMPRESSION" == "cpu" || "$FLARE_LOSSLESS_KV_COMPRESSION" == "gpu" ]]; then
+  if ! _has_prefix_cache_offload_tier "${EXTRA_FLARE_ARGS:-}" ""; then
+    echo "ERROR: FLARE_LOSSLESS_KV_COMPRESSION=${FLARE_LOSSLESS_KV_COMPRESSION} requires a prefix-cache offload tier (--prefix-cache-memory/disk/pool in EXTRA_FLARE_ARGS)." >&2
+    exit 1
+  fi
 fi
 
 PIN_CPUS="$(_resolve_cpu_affinity)"
@@ -79,63 +80,84 @@ fi
 _assert_no_other_engines hyperflare
 
 FLARE_BIN="${FLARE_BIN:-$FLARE_ROOT/hyperflare/flare-cli/target/release/flare}"
-MODE_CORE_RECORD="$FLARE_ROOT/core-${RECORD_KEY}.path"
-MODE_MTP_RECORD="$FLARE_ROOT/core-${RECORD_KEY}.mtp"
-MODE_CONC_RECORD="$FLARE_ROOT/core-${RECORD_KEY}.concurrency"
-
 if [[ ! -x "$FLARE_BIN" ]]; then
   echo "ERROR: flare binary not found at $FLARE_BIN. Run ./scripts/hyperflare-build.sh first." >&2
   exit 1
 fi
 
 PACKAGE=""
+RECORD_KEY=""
+MODE_MANIFEST=""
+MODE_MTP_RECORD=""
+MODE_CONC_RECORD=""
 if [[ -n "${FLARE_PACKAGE:-}" ]]; then
   PACKAGE="$FLARE_PACKAGE"
-elif [[ -f "$MODE_CORE_RECORD" ]]; then
-  RECORDED="$(head -n 1 "$MODE_CORE_RECORD" | tr -d '\r\n')"
-  if [[ -n "$RECORDED" && -f "$RECORDED" ]]; then
-    PACKAGE="$RECORDED"
-  fi
+  RECORD_KEY="explicit-package"
+else
+  _flare_resolve_record_files "$MODEL" "$EXPLICIT_RECORD"
+  RECORD_KEY="$RESOLVED_RECORD_KEY"
+  PACKAGE="$RESOLVED_CORE_PATH"
+  MODE_MANIFEST="$RESOLVED_MANIFEST_PATH"
+  MODE_MTP_RECORD="$RESOLVED_MTP_PATH"
+  MODE_CONC_RECORD="$RESOLVED_CONC_PATH"
 fi
 
 if [[ -z "$PACKAGE" || ! -f "$PACKAGE" ]]; then
-  echo "ERROR: No exported core recorded for MODEL=$MODEL ($MODE_CORE_RECORD)." >&2
+  echo "ERROR: No exported core recorded for MODEL=$MODEL (key='$RECORD_KEY' under $FLARE_ROOT)." >&2
   if [[ "$MODEL" == "nano" ]]; then
-    echo "Run: MODEL=nano FLARE_MODE=$FLARE_MODE ./scripts/hyperflare-export.sh  (include matching opt-in export env vars for key '$RECORD_KEY')" >&2
+    echo "Run: MODEL=nano FLARE_MODE=$FLARE_MODE ./scripts/hyperflare-export.sh  (include matching export env vars, or set FLARE_CORE_RECORD=<key>)" >&2
   else
-    echo "Run: MODEL=glimmer GLIMMER_KV_DTYPE=$GLIMMER_KV_DTYPE ./scripts/hyperflare-export.sh  (include matching opt-in export env vars for key '$RECORD_KEY')" >&2
+    echo "Run: MODEL=glimmer GLIMMER_KV_DTYPE=$GLIMMER_KV_DTYPE ./scripts/hyperflare-export.sh  (include matching export env vars, or set FLARE_CORE_RECORD=<key>)" >&2
   fi
   echo "(Or pass an explicit core path via FLARE_PACKAGE=/path/to/model.safetensors)" >&2
   exit 1
 fi
 
-if [[ -z "${MTP_DRAFT_TOKENS:-}" && -z "${FLARE_PACKAGE:-}" && -f "$MODE_MTP_RECORD" ]]; then
+RECORDED_K=""
+if [[ -n "$MODE_MTP_RECORD" && -f "$MODE_MTP_RECORD" ]]; then
   RECORDED_K="$(head -n 1 "$MODE_MTP_RECORD" | tr -d '\r\n')"
-  if [[ "$RECORDED_K" =~ ^[0-9]+$ ]]; then
+fi
+if [[ "$MODEL" == "nano" ]]; then
+  if [[ -z "${MTP_DRAFT_TOKENS:-}" && -z "${FLARE_PACKAGE:-}" ]] && _is_uint "$RECORDED_K"; then
     DEFAULT_K="$RECORDED_K"
   fi
+  DRAFT_TOKENS="${MTP_DRAFT_TOKENS:-$DEFAULT_K}"
+else
+  if [[ -z "${FLARE_PACKAGE:-}" ]] && _is_uint "$RECORDED_K"; then
+    DEFAULT_K="$RECORDED_K"
+  fi
+  DRAFT_TOKENS="$DEFAULT_K"
 fi
-DRAFT_TOKENS="${MTP_DRAFT_TOKENS:-$DEFAULT_K}"
+if ! _is_uint "$DRAFT_TOKENS"; then
+  echo "ERROR: Invalid draft token count '$DRAFT_TOKENS' (expected canonical integer >= 0)." >&2
+  exit 1
+fi
 
 # Defeat flare run's DGX Spark unified_dedicated auto-cap (C=8) when the core was exported for C>8.
-EFFECTIVE_SERVE_CONCURRENCY="$FLARE_SERVE_MAX_CONCURRENCY"
-if [[ -z "$EFFECTIVE_SERVE_CONCURRENCY" && -z "${FLARE_PACKAGE:-}" && -f "$MODE_CONC_RECORD" ]]; then
+RECORDED_CONC=""
+if [[ -n "$MODE_CONC_RECORD" && -f "$MODE_CONC_RECORD" ]]; then
   RECORDED_CONC="$(head -n 1 "$MODE_CONC_RECORD" | tr -d '\r\n')"
-  if [[ "$RECORDED_CONC" =~ ^[0-9]+$ ]] && (( RECORDED_CONC > 8 )); then
-    EFFECTIVE_SERVE_CONCURRENCY="$RECORDED_CONC"
-  fi
+fi
+EFFECTIVE_SERVE_CONCURRENCY="$FLARE_SERVE_MAX_CONCURRENCY"
+if [[ -z "$EFFECTIVE_SERVE_CONCURRENCY" && -z "${FLARE_PACKAGE:-}" ]] && _is_uint "$RECORDED_CONC" && (( RECORDED_CONC > 8 )); then
+  EFFECTIVE_SERVE_CONCURRENCY="$RECORDED_CONC"
 fi
 
-# Probe supported flare run flags BEFORE stopping any live service.
+# Probe supported flare run flags and validate runtime overrides against core metadata BEFORE stopping any live service.
 FLARE_PASS_KV_CODEC=""
 FLARE_PASS_KV_EXTEND=""
 if [[ -n "$FLARE_LOSSLESS_KV_COMPRESSION" || -n "$FLARE_KV_CACHE_EXTEND" ]]; then
   FLARE_RUN_HELP="$("$FLARE_BIN" run --help 2>&1 || true)"
-  if [[ -n "$FLARE_LOSSLESS_KV_COMPRESSION" ]] && printf '%s\n' "$FLARE_RUN_HELP" | grep -Fq -- "--lossless-kv-compression"; then
-    FLARE_PASS_KV_CODEC="$FLARE_LOSSLESS_KV_COMPRESSION"
+  if [[ -n "$FLARE_LOSSLESS_KV_COMPRESSION" ]]; then
+    if grep -Fq -- "--lossless-kv-compression" <<< "$FLARE_RUN_HELP"; then
+      FLARE_PASS_KV_CODEC="$FLARE_LOSSLESS_KV_COMPRESSION"
+    elif [[ "$FLARE_LOSSLESS_KV_COMPRESSION" != "off" ]]; then
+      echo "ERROR: FLARE_LOSSLESS_KV_COMPRESSION='$FLARE_LOSSLESS_KV_COMPRESSION' requested --lossless-kv-compression, but installed flare does not support it." >&2
+      exit 1
+    fi
   fi
   if [[ -n "$FLARE_KV_CACHE_EXTEND" ]]; then
-    if printf '%s\n' "$FLARE_RUN_HELP" | grep -Fq -- "--kv-cache-extend"; then
+    if grep -Fq -- "--kv-cache-extend" <<< "$FLARE_RUN_HELP"; then
       FLARE_PASS_KV_EXTEND="$FLARE_KV_CACHE_EXTEND"
     else
       echo "ERROR: FLARE_KV_CACHE_EXTEND='$FLARE_KV_CACHE_EXTEND' requested --kv-cache-extend, but installed flare does not support it." >&2
@@ -143,6 +165,10 @@ if [[ -n "$FLARE_LOSSLESS_KV_COMPRESSION" || -n "$FLARE_KV_CACHE_EXTEND" ]]; the
     fi
   fi
 fi
+
+_validate_runtime_core_compat \
+  "$FLARE_BIN" "$PACKAGE" "$MODE_MANIFEST" "$RECORDED_CONC" "$RECORDED_K" "$MODEL" \
+  "$EFFECTIVE_SERVE_CONCURRENCY" "$DRAFT_TOKENS" "$FLARE_MTP_ADAPTIVE_VERIFICATION" "$FLARE_PASS_KV_CODEC"
 
 # Stop any existing HyperFlare service first (makes model switching 1 command)
 for svc in "$FLARE_SERVICE" "nemochonk-hyperflare"; do
@@ -229,11 +255,8 @@ else
   rm -f "$API_KEY_FILE"
 fi
 
-if [[ -n "${EXTRA_FLARE_ARGS:-}" ]]; then
-  set -f
-  # shellcheck disable=SC2206
-  CMD+=(${EXTRA_FLARE_ARGS})
-  set +f
+if (( ${#EXTRA_ARGS_ARR[@]} > 0 )); then
+  CMD+=("${EXTRA_ARGS_ARR[@]}")
 fi
 
 SYSTEMD_PROPS=(
@@ -247,7 +270,7 @@ fi
 echo "Starting HyperFlare (${FLARE_SERVICE}.service)..."
 echo "  Model:   $MODEL ($RECORD_KEY) -> $SERVED_MODEL_NAME"
 echo "  Package: $PACKAGE"
-echo "  Config:  drafts=$DRAFT_TOKENS, mem=$FLARE_MEMORY_LIMIT, policy=$FLARE_SCHEDULER_POLICY, serve_concurrency=${EFFECTIVE_SERVE_CONCURRENCY:-auto}, adaptive_verify=$FLARE_MTP_ADAPTIVE_VERIFICATION, kv_codec=${FLARE_LOSSLESS_KV_COMPRESSION:-default}, cpu_pin=${PIN_CPUS:-off}"
+echo "  Config:  drafts=$DRAFT_TOKENS, mem=$FLARE_MEMORY_LIMIT, policy=$FLARE_SCHEDULER_POLICY, serve_concurrency=${EFFECTIVE_SERVE_CONCURRENCY:-auto}, adaptive_verify=$FLARE_MTP_ADAPTIVE_VERIFICATION, kv_codec=${FLARE_PASS_KV_CODEC:-default}, cpu_pin=${PIN_CPUS:-off}"
 echo "  Listen:  http://${HOST}:${PORT}/v1"
 
 systemd-run --user --unit="$FLARE_SERVICE" --collect \

@@ -3,15 +3,15 @@
 # using official upstream local-inference-lab/hyperflare-recipes (main).
 #
 # For MODEL=nano (FLARE_MODE):
-#   OPT1  (default): 100% lossless target (native MXFP4/MXFP8/BF16, MTP k=5 [3..7], NVFP4 draft head, auto BF12 lm_head)
-#   OPT2a          : 8-bit MXFP8 GDP + untouched BF16 lm_head, MTP k=3                         -> 52.5-54 tok/s
-#   OPT3           : 8-bit MXFP8 GDP + untouched BF16 lm_head, MTP k=7                         -> 54-62 tok/s (78 peak)
+#   OPT1  (default): 100% lossless target (native MXFP4/MXFP8/BF16, MTP k=5 [0..7], NVFP4 draft head, auto bit-exact BF12 lm_head)
+#   OPT2a          : 8-bit MXFP8 GDP (LOSSY GDP) + bit-exact BF12 lm_head (or BF16 with FLARE_LM_HEAD_QUANT=off), MTP k=3
+#   OPT3           : 8-bit MXFP8 GDP (LOSSY GDP) + bit-exact BF12 lm_head (or BF16 with FLARE_LM_HEAD_QUANT=off), MTP k=7
 # After updating recipes, re-export / re-prepare this Mistral 5 core to pick up merged kernel changes (#746/flashinfer#786, flashinfer#847, #630, #810).
 # Optional 100% lossless flag: NANO_MOE_W2_COMPACT=e4m1 / --moe-w2-compact e4m1 (#746/flashinfer#786, 6-bit bit-exact).
 # Optional LOSSY flag (not default): NANO_DENSE_QUANT=mxfp8 / --dense-quantization mxfp8 (#812).
-# Optional: FLARE_LANGUAGE_MODEL_ONLY=1, FLARE_PREFILL_CHUNK_SIZE=<tokens>.
+# Optional: FLARE_PREFILL_CHUNK_SIZE=<multiple of 64; >=3136 on Nano>, FLARE_LANGUAGE_MODEL_ONLY=1 (Glimmer only).
 #
-# For MODEL=glimmer (GLIMMER_KV_DTYPE=fp8|bf16):
+# For MODEL=glimmer (GLIMMER_KV_DTYPE=bf16|fp8; default bf16 = lossless KV matching checkpoint kv_cache_quant_algo=null):
 #   Official #588 muse_glimmer recipe: QAT ModelOpt NVFP4 + 50L Vision + 5-layer DFlash-2 (default 11 drafts, max 15)
 #   Optional draft-only flag (not default; verified output stays lossless):
 #     GLIMMER_DRAFT_BODY_QUANT=nvfp4 (#807, works with NVFP4-assistant or BF16 meta-models/Muse-Glimmer-1.5-30B-assistant)
@@ -50,17 +50,36 @@ case "$FLARE_NO_GPU_KV_CODEC" in
     ;;
 esac
 
-if [[ ! "$FLARE_MAX_CONCURRENCY" =~ ^[0-9]+$ ]] || (( FLARE_MAX_CONCURRENCY < 1 )); then
-  echo "ERROR: Invalid FLARE_MAX_CONCURRENCY='$FLARE_MAX_CONCURRENCY' (expected integer >= 1)." >&2
+if ! _is_uint "$FLARE_MAX_CONCURRENCY" || (( FLARE_MAX_CONCURRENCY < 1 )); then
+  echo "ERROR: Invalid FLARE_MAX_CONCURRENCY='$FLARE_MAX_CONCURRENCY' (expected canonical integer >= 1)." >&2
   exit 1
 fi
-if [[ ! "$FLARE_SPEC_TOKEN_CAPACITY" =~ ^[0-9]+$ ]] || (( FLARE_SPEC_TOKEN_CAPACITY < 1 )); then
-  echo "ERROR: Invalid FLARE_SPEC_TOKEN_CAPACITY='$FLARE_SPEC_TOKEN_CAPACITY' (expected integer >= 1)." >&2
+if [[ "$MODEL" == "nano" && "$FLARE_LANGUAGE_MODEL_ONLY" == "1" ]]; then
+  echo "ERROR: FLARE_LANGUAGE_MODEL_ONLY=1 is not supported for MODEL=nano upstream (Mistral 5 vision tower is not declared separable in hyperflare-blackwell-recipes; text-only export is Glimmer-only)." >&2
+  exit 1
+fi
+if [[ "$FLARE_LANGUAGE_MODEL_ONLY" != "1" ]]; then
+  if ! _is_uint "$FLARE_IMAGE_CONCURRENCY" || (( FLARE_IMAGE_CONCURRENCY < 1 )); then
+    echo "ERROR: Invalid FLARE_IMAGE_CONCURRENCY='$FLARE_IMAGE_CONCURRENCY' (expected canonical integer >= 1)." >&2
+    exit 1
+  fi
+  if (( FLARE_IMAGE_CONCURRENCY > FLARE_MAX_CONCURRENCY )); then
+    echo "ERROR: FLARE_IMAGE_CONCURRENCY ($FLARE_IMAGE_CONCURRENCY) cannot exceed FLARE_MAX_CONCURRENCY ($FLARE_MAX_CONCURRENCY)." >&2
+    if [[ "$MODEL" == "glimmer" ]]; then
+      echo "       Set FLARE_IMAGE_CONCURRENCY=${FLARE_MAX_CONCURRENCY} (or <= ${FLARE_MAX_CONCURRENCY}), or FLARE_LANGUAGE_MODEL_ONLY=1." >&2
+    else
+      echo "       Set FLARE_IMAGE_CONCURRENCY=${FLARE_MAX_CONCURRENCY} (or <= ${FLARE_MAX_CONCURRENCY})." >&2
+    fi
+    exit 1
+  fi
+fi
+if ! _is_uint "$FLARE_SPEC_TOKEN_CAPACITY" || (( FLARE_SPEC_TOKEN_CAPACITY < 1 )); then
+  echo "ERROR: Invalid FLARE_SPEC_TOKEN_CAPACITY='$FLARE_SPEC_TOKEN_CAPACITY' (expected canonical integer >= 1)." >&2
   exit 1
 fi
 if [[ -n "$FLARE_SPEC_GRAPH_BUDGET" ]]; then
-  if [[ ! "$FLARE_SPEC_GRAPH_BUDGET" =~ ^[0-9]+$ ]] || (( FLARE_SPEC_GRAPH_BUDGET < 1 )); then
-    echo "ERROR: Invalid FLARE_SPEC_GRAPH_BUDGET='$FLARE_SPEC_GRAPH_BUDGET' (expected integer >= 1)." >&2
+  if ! _is_uint "$FLARE_SPEC_GRAPH_BUDGET" || (( FLARE_SPEC_GRAPH_BUDGET < 1 )); then
+    echo "ERROR: Invalid FLARE_SPEC_GRAPH_BUDGET='$FLARE_SPEC_GRAPH_BUDGET' (expected canonical integer >= 1)." >&2
     exit 1
   fi
 fi
@@ -80,15 +99,15 @@ case "$NANO_MIXED_PREFILL" in
     ;;
 esac
 if [[ -n "$NANO_MTP_LOCAL_WINDOW" ]]; then
-  if [[ ! "$NANO_MTP_LOCAL_WINDOW" =~ ^[0-9]+$ ]] || (( NANO_MTP_LOCAL_WINDOW < 16 )); then
-    echo "ERROR: Invalid NANO_MTP_LOCAL_WINDOW='$NANO_MTP_LOCAL_WINDOW' (expected integer >= 16, e.g. 256)." >&2
+  if ! _is_uint "$NANO_MTP_LOCAL_WINDOW" || (( NANO_MTP_LOCAL_WINDOW < 16 )); then
+    echo "ERROR: Invalid NANO_MTP_LOCAL_WINDOW='$NANO_MTP_LOCAL_WINDOW' (expected canonical integer >= 16, e.g. 256)." >&2
     exit 1
   fi
 fi
 
 if [[ -n "$FLARE_PREFILL_CHUNK_SIZE" ]]; then
-  if [[ ! "$FLARE_PREFILL_CHUNK_SIZE" =~ ^[0-9]+$ ]] || (( FLARE_PREFILL_CHUNK_SIZE < 256 )); then
-    echo "ERROR: Invalid FLARE_PREFILL_CHUNK_SIZE='$FLARE_PREFILL_CHUNK_SIZE' (expected integer >= 256)." >&2
+  if ! _is_uint "$FLARE_PREFILL_CHUNK_SIZE" || (( FLARE_PREFILL_CHUNK_SIZE < 256 )) || (( FLARE_PREFILL_CHUNK_SIZE % 64 != 0 )); then
+    echo "ERROR: Invalid FLARE_PREFILL_CHUNK_SIZE='$FLARE_PREFILL_CHUNK_SIZE' (expected canonical integer >= 256 and a multiple of 64)." >&2
     exit 1
   fi
 fi
@@ -132,7 +151,7 @@ esac
 
 _require_export_flag() {
   local help_text="$1" flag="$2" env_name="$3"
-  if ! printf '%s\n' "$help_text" | grep -Fq -- "$flag"; then
+  if ! grep -Fq -- "$flag" <<< "$help_text"; then
     echo "ERROR: $env_name requested $flag, but installed hyperflare-recipes does not support it." >&2
     echo "Update to latest upstream main with: ./scripts/hyperflare-build.sh" >&2
     exit 1
@@ -150,6 +169,18 @@ if ! systemctl --user show-environment >/dev/null 2>&1; then
   exit 1
 fi
 
+# Prevent UMA OOM during export when another LLM server is currently holding unified memory.
+_assert_no_other_engines export
+if [[ "${FORCE:-0}" != "1" ]] && command -v nvidia-smi >/dev/null 2>&1; then
+  ACTIVE_GPU_APPS="$(nvidia-smi --query-compute-apps=pid,process_name,used_memory --format=csv,noheader 2>/dev/null | sed '/^[[:space:]]*$/d' || true)"
+  if [[ -n "$ACTIVE_GPU_APPS" ]]; then
+    echo "ERROR: Another CUDA compute process is currently holding GPU/UMA memory during export:" >&2
+    echo "$ACTIVE_GPU_APPS" >&2
+    echo "Stop running servers first (./scripts/hyperflare-stop.sh / ./scripts/llama-swap-stop.sh / ./scripts/stop.sh) or set FORCE=1." >&2
+    exit 1
+  fi
+fi
+
 mkdir -p "$FLARE_ROOT"
 
 EXPORT_ARGS=()
@@ -163,26 +194,22 @@ if [[ "$MODEL" == "nano" ]]; then
   fi
 
   case "$FLARE_MODE" in
-    OPT1)
-      GDP_QUANT="off"
-      DRAFT_TOKENS="${MTP_DRAFT_TOKENS:-5}"
-      DRAFT_HEAD_QUANT="${DRAFT_HEAD_QUANT:-nvfp4}"
-      ;;
-    OPT2a)
-      GDP_QUANT="mxfp8"
-      DRAFT_TOKENS="${MTP_DRAFT_TOKENS:-3}"
-      DRAFT_HEAD_QUANT="${DRAFT_HEAD_QUANT:-nvfp4}"
-      ;;
-    OPT3)
-      GDP_QUANT="mxfp8"
-      DRAFT_TOKENS="${MTP_DRAFT_TOKENS:-7}"
-      DRAFT_HEAD_QUANT="${DRAFT_HEAD_QUANT:-nvfp4}"
-      ;;
+    OPT1)  GDP_QUANT="off" ;;
+    OPT2a) GDP_QUANT="mxfp8" ;;
+    OPT3)  GDP_QUANT="mxfp8" ;;
     *)
       echo "ERROR: Unknown FLARE_MODE='$FLARE_MODE' (expected OPT1, OPT2a, or OPT3)." >&2
       exit 1
       ;;
   esac
+  DRAFT_TOKENS="$(_nano_export_draft_tokens)"
+  if (( DRAFT_TOKENS == 0 )); then
+    if (( _DRAFT_HEAD_QUANT_EXPLICIT == 1 )) && [[ -n "$DRAFT_HEAD_QUANT" && "$DRAFT_HEAD_QUANT" != "none" ]]; then
+      echo "ERROR: DRAFT_HEAD_QUANT='$DRAFT_HEAD_QUANT' requires Nano draft tokens >= 1 (unset DRAFT_HEAD_QUANT or set DRAFT_HEAD_QUANT=none when drafts=0)." >&2
+      exit 1
+    fi
+    DRAFT_HEAD_QUANT="none"
+  fi
 
   case "$FLARE_LM_HEAD_QUANT" in
     auto|bf12|off) ;;
@@ -202,14 +229,14 @@ if [[ "$MODEL" == "nano" ]]; then
 
   # Probe installed mistral5 recipe CLI flags for forward-compatible lossless speedups (#552, #638, #746, #609, #610, #582).
   NANO_HELP=""
-  if [[ "$FLARE_LM_HEAD_QUANT" != "off" || "$FLARE_EXPERT_SCALE_COMPRESSION" != "off" || -n "$NANO_MOE_W2_COMPACT" || "$NANO_PACKED_PREFILL" == "1" || "$NANO_MIXED_PREFILL" == "1" || -n "$NANO_MTP_LOCAL_WINDOW" ]]; then
-    NANO_HELP="$("$IGNITION_BIN" export nemochonk-nano --help 2>&1 || true)"
+  if [[ "$FLARE_LM_HEAD_QUANT" != "off" || "$FLARE_EXPERT_SCALE_COMPRESSION" != "off" || -n "$NANO_MOE_W2_COMPACT" || "$NANO_PACKED_PREFILL" == "1" || "$NANO_MIXED_PREFILL" == "1" || -n "$NANO_MTP_LOCAL_WINDOW" || "$NANO_DENSE_QUANT" == "mxfp8" ]]; then
+    NANO_HELP="$(_flare_get_ignition_nano_help)"
   fi
 
   LM_HEAD_FLAG=()
   LM_HEAD_LABEL="bf16"
   if [[ "$FLARE_LM_HEAD_QUANT" == "auto" ]]; then
-    if printf '%s\n' "$NANO_HELP" | grep -q -- "--lm-head-quantization"; then
+    if grep -Fq -- "--lm-head-quantization" <<< "$NANO_HELP"; then
       LM_HEAD_FLAG=(--lm-head-quantization bf12)
       LM_HEAD_LABEL="bf12 (bit-exact lossless)"
     else
@@ -217,7 +244,7 @@ if [[ "$MODEL" == "nano" ]]; then
       echo "       (Rebuild with ./scripts/hyperflare-build.sh to pick up merged PR #552 from upstream main.)"
     fi
   elif [[ "$FLARE_LM_HEAD_QUANT" == "bf12" ]]; then
-    if printf '%s\n' "$NANO_HELP" | grep -q -- "--lm-head-quantization"; then
+    if grep -Fq -- "--lm-head-quantization" <<< "$NANO_HELP"; then
       LM_HEAD_FLAG=(--lm-head-quantization bf12)
       LM_HEAD_LABEL="bf12 (bit-exact lossless)"
     else
@@ -238,18 +265,24 @@ if [[ "$MODEL" == "nano" ]]; then
     W2_COMPACT_FLAG=(--moe-w2-compact "$NANO_MOE_W2_COMPACT")
     SCALE_COMP_LABEL="w2-compact-${NANO_MOE_W2_COMPACT} (bit-exact lossless)"
   elif [[ "$FLARE_EXPERT_SCALE_COMPRESSION" == "auto" ]]; then
-    if printf '%s\n' "$NANO_HELP" | grep -q -- "--expert-scale-compression"; then
+    if grep -Fq -- "--expert-scale-compression" <<< "$NANO_HELP"; then
       SCALE_COMP_FLAG=(--expert-scale-compression csf)
       SCALE_COMP_LABEL="csf (lossless)"
     fi
   elif [[ "$FLARE_EXPERT_SCALE_COMPRESSION" == "csf" || "$FLARE_EXPERT_SCALE_COMPRESSION" == "native" ]]; then
-    if printf '%s\n' "$NANO_HELP" | grep -q -- "--expert-scale-compression"; then
+    if grep -Fq -- "--expert-scale-compression" <<< "$NANO_HELP"; then
       SCALE_COMP_FLAG=(--expert-scale-compression "$FLARE_EXPERT_SCALE_COMPRESSION")
       SCALE_COMP_LABEL="$FLARE_EXPERT_SCALE_COMPRESSION"
     else
       echo "ERROR: FLARE_EXPERT_SCALE_COMPRESSION=$FLARE_EXPERT_SCALE_COMPRESSION requested, but installed hyperflare-recipes does not support --expert-scale-compression yet." >&2
       exit 1
     fi
+  fi
+
+  PREFILL_CHUNK="${FLARE_PREFILL_CHUNK_SIZE:-4096}"
+  if (( PREFILL_CHUNK < 3136 )); then
+    echo "ERROR: MODEL=nano requires FLARE_PREFILL_CHUNK_SIZE >= 3136 (smallest 64-token-aligned multiple >= 3080 Pixtral vision tokens; got ${PREFILL_CHUNK})." >&2
+    exit 1
   fi
 
   # Clean symlinked staging dir so MODEL_DIR is never mutated and metadata stays excluded.
@@ -268,7 +301,6 @@ if [[ "$MODEL" == "nano" ]]; then
     ln -s consolidated.safetensors.index.json "$STAGE_DIR/model.safetensors.index.json"
   fi
 
-  PREFILL_CHUNK="${FLARE_PREFILL_CHUNK_SIZE:-4096}"
   EXPORT_ARGS=(
     "$IGNITION_BIN" export "$STAGE_DIR"
     --repo-id "$NANO_HF_REPO"
@@ -294,8 +326,8 @@ if [[ "$MODEL" == "nano" ]]; then
       echo "ERROR: NANO_MTP_LOCAL_WINDOW cannot be combined with NANO_PACKED_PREFILL=1 or NANO_MIXED_PREFILL=1 (rejected upstream by mistral5 recipe)." >&2
       exit 1
     fi
-    if ! [[ "$DRAFT_TOKENS" =~ ^[0-9]+$ ]] || (( DRAFT_TOKENS < 1 )); then
-      echo "ERROR: NANO_MTP_LOCAL_WINDOW requires MTP_DRAFT_TOKENS >= 1 (got '$DRAFT_TOKENS')." >&2
+    if (( DRAFT_TOKENS < 1 )); then
+      echo "ERROR: NANO_MTP_LOCAL_WINDOW requires Nano draft tokens >= 1 (got '$DRAFT_TOKENS')." >&2
       exit 1
     fi
     _require_export_flag "$NANO_HELP" "--mtp-local-window" "NANO_MTP_LOCAL_WINDOW"
@@ -304,7 +336,7 @@ if [[ "$MODEL" == "nano" ]]; then
   if [[ "$GDP_QUANT" == "mxfp8" ]]; then
     EXPORT_ARGS+=(--gdp-quantization mxfp8)
   fi
-  if [[ -n "$DRAFT_HEAD_QUANT" && "$DRAFT_HEAD_QUANT" != "none" ]]; then
+  if (( DRAFT_TOKENS > 0 )) && [[ -n "$DRAFT_HEAD_QUANT" && "$DRAFT_HEAD_QUANT" != "none" ]]; then
     EXPORT_ARGS+=(--draft-head-quantization "$DRAFT_HEAD_QUANT")
   fi
   if (( ${#LM_HEAD_FLAG[@]} > 0 )); then
@@ -317,24 +349,15 @@ if [[ "$MODEL" == "nano" ]]; then
     EXPORT_ARGS+=("${W2_COMPACT_FLAG[@]}")
   fi
   if [[ "$NANO_DENSE_QUANT" == "mxfp8" ]]; then
-    if [[ -z "$NANO_HELP" ]]; then
-      NANO_HELP="$("$IGNITION_BIN" export nemochonk-nano --help 2>&1 || true)"
-    fi
     _require_export_flag "$NANO_HELP" "--dense-quantization" "NANO_DENSE_QUANT"
     EXPORT_ARGS+=(--dense-quantization mxfp8)
     echo "[WARN] NANO_DENSE_QUANT=mxfp8 is LOSSY (#812). Default OPT1 remains checkpoint-precision dense weights."
   fi
-  if [[ "$FLARE_LANGUAGE_MODEL_ONLY" == "1" ]]; then
-    if [[ -z "$NANO_HELP" ]]; then
-      NANO_HELP="$("$IGNITION_BIN" export nemochonk-nano --help 2>&1 || true)"
-    fi
-    _require_export_flag "$NANO_HELP" "--language-model-only" "FLARE_LANGUAGE_MODEL_ONLY"
-    EXPORT_ARGS+=(--language-model-only)
-  fi
 
+  MANIFEST_JSON="$(_flare_core_manifest_json nano)"
   RECORD_KEY="$(_flare_core_record_key_for nano)"
   RECORDED_DRAFT_TOKENS="$DRAFT_TOKENS"
-  echo "=== Exporting HyperFlare core (MODEL=nano, FLARE_MODE=$FLARE_MODE, GDP=$GDP_QUANT, dense=${NANO_DENSE_QUANT:-checkpoint}, lm_head=$LM_HEAD_LABEL, scales=$SCALE_COMP_LABEL, MTP k=$DRAFT_TOKENS, draft_head=$DRAFT_HEAD_QUANT, max_conc=$FLARE_MAX_CONCURRENCY, spec_cap=$FLARE_SPEC_TOKEN_CAPACITY, packed_pf=$NANO_PACKED_PREFILL, mixed_pf=$NANO_MIXED_PREFILL, mtp_local_win=${NANO_MTP_LOCAL_WINDOW:-off}, prefill_chunk=$PREFILL_CHUNK, text_only=$FLARE_LANGUAGE_MODEL_ONLY, autotune=$FLARE_AUTOTUNE_EFFORT) ==="
+  echo "=== Exporting HyperFlare core (MODEL=nano, key=$RECORD_KEY, FLARE_MODE=$FLARE_MODE, GDP=$GDP_QUANT, dense=${NANO_DENSE_QUANT:-checkpoint}, lm_head=$LM_HEAD_LABEL, scales=$SCALE_COMP_LABEL, MTP k=$DRAFT_TOKENS, draft_head=$DRAFT_HEAD_QUANT, max_conc=$FLARE_MAX_CONCURRENCY, img_conc=$FLARE_IMAGE_CONCURRENCY, spec_cap=$FLARE_SPEC_TOKEN_CAPACITY, packed_pf=$NANO_PACKED_PREFILL, mixed_pf=$NANO_MIXED_PREFILL, mtp_local_win=${NANO_MTP_LOCAL_WINDOW:-off}, prefill_chunk=$PREFILL_CHUNK, autotune=$FLARE_AUTOTUNE_EFFORT) ==="
 
 elif [[ "$MODEL" == "glimmer" ]]; then
   if [[ ! -f "$GLIMMER_MODEL_DIR/config.json" || ! -f "$GLIMMER_MODEL_DIR/model.safetensors.index.json" ]]; then
@@ -349,7 +372,14 @@ elif [[ "$MODEL" == "glimmer" ]]; then
       ;;
   esac
 
-  DRAFT_TOKENS="${MTP_DRAFT_TOKENS:-$GLIMMER_FLARE_DRAFT_TOKENS}"
+  DRAFT_TOKENS="$(_glimmer_export_draft_tokens)"
+
+  if (( DRAFT_TOKENS == 0 )); then
+    if [[ -n "$GLIMMER_DRAFT_HEAD_QUANT" || -n "$GLIMMER_DRAFT_BODY_QUANT" || -n "$FLARE_SPEC_GRAPH_BUDGET" ]]; then
+      echo "ERROR: GLIMMER_DRAFT_HEAD_QUANT / GLIMMER_DRAFT_BODY_QUANT / FLARE_SPEC_GRAPH_BUDGET require Glimmer draft tokens >= 1." >&2
+      exit 1
+    fi
+  fi
 
   if (( DRAFT_TOKENS > 0 )); then
     if [[ ! -s "$GLIMMER_ASSISTANT_DIR/config.json" || ! -s "$GLIMMER_ASSISTANT_DIR/model.safetensors" ]]; then
@@ -404,7 +434,6 @@ else:
     --repo-id "$GLIMMER_HF_REPO"
     --gpus 0
     --max-concurrency "$FLARE_MAX_CONCURRENCY"
-    --image-concurrency "$FLARE_IMAGE_CONCURRENCY"
     --prefill-chunk-size "$PREFILL_CHUNK"
     --kv-cache-dtype "$GLIMMER_KV_DTYPE"
     --mtp-draft-tokens "$DRAFT_TOKENS"
@@ -416,13 +445,19 @@ else:
   GLIMMER_HELP=""
   if [[ -n "$GLIMMER_DRAFT_HEAD_QUANT" || -n "$GLIMMER_DRAFT_BODY_QUANT" || "$FLARE_LANGUAGE_MODEL_ONLY" == "1" || -n "$FLARE_SPEC_GRAPH_BUDGET" ]]; then
     GLIMMER_HELP="$("$IGNITION_BIN" export muse-glimmer-1.5-30b-nvfp4 --help 2>&1 || true)"
-    if [[ -z "$GLIMMER_HELP" ]] || ! printf '%s\n' "$GLIMMER_HELP" | grep -qE -- '--mtp-draft-tokens|--kv-cache-dtype'; then
+    if [[ -z "$GLIMMER_HELP" ]] || ! grep -qE -- '--mtp-draft-tokens|--kv-cache-dtype' <<< "$GLIMMER_HELP"; then
       GLIMMER_HELP="$("$IGNITION_BIN" export "$STAGE_DIR" --help 2>&1 || true)"
     fi
   fi
+  if [[ "$FLARE_LANGUAGE_MODEL_ONLY" == "1" ]]; then
+    _require_export_flag "$GLIMMER_HELP" "--language-model-only" "FLARE_LANGUAGE_MODEL_ONLY"
+    EXPORT_ARGS+=(--language-model-only)
+  else
+    EXPORT_ARGS+=(--image-concurrency "$FLARE_IMAGE_CONCURRENCY")
+  fi
   if [[ -n "$FLARE_SPEC_GRAPH_BUDGET" ]]; then
-    if ! [[ "$DRAFT_TOKENS" =~ ^[0-9]+$ ]] || (( DRAFT_TOKENS < 1 )); then
-      echo "ERROR: FLARE_SPEC_GRAPH_BUDGET requires MTP_DRAFT_TOKENS / GLIMMER_FLARE_DRAFT_TOKENS >= 1 (got '$DRAFT_TOKENS')." >&2
+    if (( DRAFT_TOKENS < 1 )); then
+      echo "ERROR: FLARE_SPEC_GRAPH_BUDGET requires Glimmer draft tokens >= 1 (got '$DRAFT_TOKENS')." >&2
       exit 1
     fi
     _require_export_flag "$GLIMMER_HELP" "--speculative-graph-budget" "FLARE_SPEC_GRAPH_BUDGET"
@@ -436,20 +471,17 @@ else:
     _require_export_flag "$GLIMMER_HELP" "--draft-body-quantization" "GLIMMER_DRAFT_BODY_QUANT"
     EXPORT_ARGS+=(--draft-body-quantization "$GLIMMER_DRAFT_BODY_QUANT")
   fi
-  if [[ "$FLARE_LANGUAGE_MODEL_ONLY" == "1" ]]; then
-    _require_export_flag "$GLIMMER_HELP" "--language-model-only" "FLARE_LANGUAGE_MODEL_ONLY"
-    EXPORT_ARGS+=(--language-model-only)
-  fi
 
+  MANIFEST_JSON="$(_flare_core_manifest_json glimmer)"
   RECORD_KEY="$(_flare_core_record_key_for glimmer)"
   RECORDED_DRAFT_TOKENS="$DRAFT_TOKENS"
-  echo "=== Exporting HyperFlare core (MODEL=glimmer, KV=$GLIMMER_KV_DTYPE, DFlash-2 drafts=$DRAFT_TOKENS, assistant=$(basename "$GLIMMER_ASSISTANT_DIR"), draft_head=${GLIMMER_DRAFT_HEAD_QUANT:-checkpoint}, draft_body=${GLIMMER_DRAFT_BODY_QUANT:-checkpoint}, max_conc=$FLARE_MAX_CONCURRENCY, spec_cap=$FLARE_SPEC_TOKEN_CAPACITY, graph_budget=${FLARE_SPEC_GRAPH_BUDGET:-default}, prefill_chunk=$PREFILL_CHUNK, text_only=$FLARE_LANGUAGE_MODEL_ONLY, Vision=$([[ "$FLARE_LANGUAGE_MODEL_ONLY" == "1" ]] && echo off || echo 50L), autotune=$FLARE_AUTOTUNE_EFFORT) ==="
+  echo "=== Exporting HyperFlare core (MODEL=glimmer, key=$RECORD_KEY, KV=$GLIMMER_KV_DTYPE, DFlash-2 drafts=$DRAFT_TOKENS, assistant=$(basename "$GLIMMER_ASSISTANT_DIR"), draft_head=${GLIMMER_DRAFT_HEAD_QUANT:-checkpoint}, draft_body=${GLIMMER_DRAFT_BODY_QUANT:-checkpoint}, max_conc=$FLARE_MAX_CONCURRENCY, img_conc=$([[ "$FLARE_LANGUAGE_MODEL_ONLY" == "1" ]] && echo off || echo "$FLARE_IMAGE_CONCURRENCY"), spec_cap=$FLARE_SPEC_TOKEN_CAPACITY, graph_budget=${FLARE_SPEC_GRAPH_BUDGET:-default}, prefill_chunk=$PREFILL_CHUNK, text_only=$FLARE_LANGUAGE_MODEL_ONLY, Vision=$([[ "$FLARE_LANGUAGE_MODEL_ONLY" == "1" ]] && echo off || echo 50L), autotune=$FLARE_AUTOTUNE_EFFORT) ==="
 fi
 
 # Optional NVIDIA/hyperflare-inference#1302: reclaim KV-codec SMs (8 SMs on R580/CUDA 13.0, 2 SMs on R595+/CUDA 13.1+).
 if [[ "$FLARE_NO_GPU_KV_CODEC" != "0" && "$FLARE_NO_GPU_KV_CODEC" != "off" ]]; then
-  IGNITION_EXPORT_HELP="$("$IGNITION_BIN" export --help 2>&1 || true)"
-  if printf '%s\n' "$IGNITION_EXPORT_HELP" | grep -Fq -- "--no-gpu-kv-codec"; then
+  IGNITION_EXPORT_HELP="$(_flare_get_ignition_top_help)"
+  if grep -Fq -- "--no-gpu-kv-codec" <<< "$IGNITION_EXPORT_HELP"; then
     EXPORT_ARGS+=(--no-gpu-kv-codec)
     echo "[INFO] Enabling --no-gpu-kv-codec (#1302: reclaims KV-codec SMs — 8 SMs on R580/CUDA 13.0 or 2 SMs on R595+/CUDA 13.1+)."
   elif [[ "$FLARE_NO_GPU_KV_CODEC" == "1" || "$FLARE_NO_GPU_KV_CODEC" == "on" ]]; then
@@ -492,7 +524,19 @@ if [[ -n "$EXPORTED_ENTRY" ]]; then
   printf '%s\n' "$CORE_FILE" > "$FLARE_ROOT/core-${RECORD_KEY}.path"
   printf '%s\n' "$RECORDED_DRAFT_TOKENS" > "$FLARE_ROOT/core-${RECORD_KEY}.mtp"
   printf '%s\n' "$FLARE_MAX_CONCURRENCY" > "$FLARE_ROOT/core-${RECORD_KEY}.concurrency"
+  python3 - "$MANIFEST_JSON" "$RECORD_KEY" "$CORE_FILE" "$FLARE_ROOT/core-${RECORD_KEY}.manifest.json" <<'PY'
+import json, sys
+obj = json.loads(sys.argv[1])
+obj["record_key"] = sys.argv[2]
+obj["core_path"] = sys.argv[3]
+with open(sys.argv[4], "w", encoding="utf-8") as f:
+    json.dump(obj, f, indent=2, sort_keys=True)
+    f.write("\n")
+PY
   echo "[OK] Recorded exported core for ${RECORD_KEY} (drafts=${RECORDED_DRAFT_TOKENS}, max_conc=${FLARE_MAX_CONCURRENCY}): $CORE_FILE"
+  echo "     Start anytime without repeating export env vars:"
+  echo "       MODEL=${MODEL} FLARE_CORE_RECORD=${RECORD_KEY} ./scripts/hyperflare-start.sh"
+  echo "       (or $(printf '%s' "$MODEL" | tr '[:lower:]' '[:upper:]')_CORE_RECORD=${RECORD_KEY} ./scripts/llama-swap-start.sh)"
 else
   echo "ERROR: Export finished but 'Exported cache entry:' was not found in $LOG_FILE." >&2
   exit 1

@@ -38,12 +38,16 @@ else
 fi
 
 if command -v nvidia-smi >/dev/null 2>&1; then
-  GPU_NAME="$(nvidia-smi --query-gpu=name --format=csv,noheader | head -n1 | xargs)"
-  DRIVER_VER="$(nvidia-smi --query-gpu=driver_version --format=csv,noheader | head -n1 | xargs)"
+  GPU_NAME="$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -n1 | xargs || true)"
+  DRIVER_VER="$(nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>/dev/null | head -n1 | xargs || true)"
   DRIVER_MAJOR="${DRIVER_VER%%.*}"
-  ok "GPU: ${GPU_NAME:-unknown} | NVIDIA Driver: ${DRIVER_VER:-unknown}"
-  if [[ "$DRIVER_MAJOR" =~ ^[0-9]+$ ]] && (( DRIVER_MAJOR < 595 )); then
-    warn "Driver ${DRIVER_VER} (< 595; R580 fails) may hit cudaErrorUnsupportedPtxVersion on vllm:nightly cu132 wheels. Update DGX OS / driver to R595+ (verified 620.x)."
+  if [[ -z "$GPU_NAME" && -z "$DRIVER_VER" ]]; then
+    fail "nvidia-smi is installed but failed to query the GPU/driver"
+  else
+    ok "GPU: ${GPU_NAME:-unknown} | NVIDIA Driver: ${DRIVER_VER:-unknown}"
+    if [[ "$DRIVER_MAJOR" =~ ^[0-9]+$ ]] && (( 10#$DRIVER_MAJOR < 595 )); then
+      warn "Driver ${DRIVER_VER} (< 595; R580 fails) may hit cudaErrorUnsupportedPtxVersion on vllm:nightly cu132 wheels. Update DGX OS / driver to R595+ (verified 620.x)."
+    fi
   fi
 else
   fail "nvidia-smi not found"
@@ -186,11 +190,15 @@ if [[ -r "${THP_DIR}/enabled" && -r "${THP_DIR}/defrag" ]]; then
   THP_ENABLED="$(sed -nE 's/.*\[([^]]+)\].*/\1/p' "${THP_DIR}/enabled" | head -n1)"
   THP_DEFRAG="$(sed -nE 's/.*\[([^]]+)\].*/\1/p' "${THP_DIR}/defrag" | head -n1)"
   THP_PMD_BYTES=""
+  THP_PMD_VALID=0
   if [[ -r "${THP_DIR}/hpage_pmd_size" ]]; then
     THP_PMD_BYTES="$(tr -d '[:space:]' < "${THP_DIR}/hpage_pmd_size" 2>/dev/null || true)"
+    if _is_uint "$THP_PMD_BYTES" && (( THP_PMD_BYTES > 0 )); then
+      THP_PMD_VALID=1
+    fi
   fi
   THP_LARGE_PMD=0
-  if [[ "$THP_PMD_BYTES" =~ ^[0-9]+$ ]] && (( THP_PMD_BYTES > 2097152 )); then
+  if (( THP_PMD_VALID == 1 )) && (( THP_PMD_BYTES > 2097152 )); then
     THP_LARGE_PMD=1
   fi
   THP_2M=""
@@ -205,6 +213,8 @@ if [[ -r "${THP_DIR}/enabled" && -r "${THP_DIR}/defrag" ]]; then
   if [[ "$THP_ENABLED" != "always" && "$THP_ENABLED" != "madvise" && "$THP_ENABLED" != "never" ]] || \
      [[ "$THP_DEFRAG" != "always" && "$THP_DEFRAG" != "defer" && "$THP_DEFRAG" != "defer+madvise" && "$THP_DEFRAG" != "madvise" && "$THP_DEFRAG" != "never" ]]; then
     warn "Transparent hugepages could not be parsed cleanly (enabled=${THP_ENABLED:-unknown}, defrag=${THP_DEFRAG:-unknown}). Run 'flare doctor' to verify (${THP_REM})."
+  elif (( THP_PMD_VALID == 0 )); then
+    warn "Transparent hugepage PMD size (${THP_DIR}/hpage_pmd_size) is missing or invalid ('${THP_PMD_BYTES:-missing}'). Run 'flare doctor' to verify THP/2 MiB mTHP settings."
   elif [[ "$THP_ENABLED" == "never" ]]; then
     warn "Transparent hugepages disabled (enabled=never, defrag=${THP_DEFRAG}); base-page fallback can cut mapped-host memory bandwidth. Run 'flare doctor' for /etc/tmpfiles.d/flare-thp.conf remediation (${THP_REM})."
   elif (( THP_LARGE_PMD == 1 )); then
@@ -233,30 +243,36 @@ if [[ -x "$FLARE_BIN_CHECK" ]]; then
 fi
 
 # DGX Spark GB10 OS / Hardware lossless performance checks (preventing silent 25-60% slowdowns).
+# Require aarch64/arm64 AND a bounded GB10 GPU token (never matches GB100/GB102) or Cortex-X925/A725 topology when nvidia-smi is absent.
 DETECTED_PCORES="$(_detect_spark_pcores)"
 IS_GB10=0
-if [[ "${GPU_NAME:-}" == *GB10* ]] || { [[ -z "${GPU_NAME:-}" ]] && [[ -n "$DETECTED_PCORES" ]]; }; then
-  IS_GB10=1
+if [[ "$ARCH" == "aarch64" || "$ARCH" == "arm64" ]]; then
+  if [[ "${GPU_NAME:-}" =~ (^|[^A-Za-z0-9])GB10([^A-Za-z0-9]|$) ]] || { [[ -z "${GPU_NAME:-}" ]] && [[ -n "$DETECTED_PCORES" ]]; }; then
+    IS_GB10=1
+  fi
 fi
 
 if (( IS_GB10 == 1 )); then
   echo "=== DGX Spark GB10 Hardware/OS Health Checks ==="
 
-  # 1. Cortex-X925 P-core detection (ARM implementer 0x41, part 0xd85 vs A725 E-core 0xd87).
-  if [[ -n "$DETECTED_PCORES" ]]; then
+  # 1. Cortex-X925 P-core detection (ARM implementer 0x41, part 0xd85 vs A725 E-core 0xd87) + SPARK_CPU_AFFINITY validation.
+  RESOLVED_AFFINITY=""
+  if ! RESOLVED_AFFINITY="$(_resolve_cpu_affinity 2>&1)"; then
+    fail "Invalid SPARK_CPU_AFFINITY='${SPARK_CPU_AFFINITY}': ${RESOLVED_AFFINITY#ERROR: }"
+  elif [[ -n "$DETECTED_PCORES" ]]; then
     case "$SPARK_CPU_AFFINITY" in
       ""|off|none)
         ok "Cortex-X925 P-cores detected: CPUs ${DETECTED_PCORES} (SPARK_CPU_AFFINITY=${SPARK_CPU_AFFINITY:-off}; pinning disabled)"
         ;;
       *)
-        ok "Cortex-X925 P-cores detected: CPUs ${DETECTED_PCORES} (SPARK_CPU_AFFINITY=${SPARK_CPU_AFFINITY}; avoids A725 E-core migration)"
+        ok "Cortex-X925 P-cores detected: CPUs ${DETECTED_PCORES} (SPARK_CPU_AFFINITY=${SPARK_CPU_AFFINITY} -> CPUs ${RESOLVED_AFFINITY}; avoids A725 E-core migration)"
         ;;
     esac
   else
     warn "Could not distinguish Cortex-X925 P-cores from /proc/cpuinfo (set SPARK_CPU_AFFINITY=5-9,15-19 manually on GB10, or SPARK_CPU_AFFINITY=off)"
   fi
 
-  # 2. Chrony rtcsync EC stuck-clock check (NVIDIA Forum #391208: UEFI SetTime EC mailbox collision can latch GB10 clocks to 500-850 MHz).
+  # 2. Heuristic static chrony config check for rtcsync (NVIDIA Forum #391208: UEFI SetTime / EC mailbox clock writes can latch GB10 clocks to 500-850 MHz).
   CHRONY_RTCSYNC_HITS=()
   for cfile in /etc/chrony/chrony.conf /etc/chrony.conf /etc/chrony/conf.d/*.conf; do
     if [[ -r "$cfile" ]] && grep -Eq '^[[:space:]]*rtcsync([[:space:]]|$)' "$cfile" 2>/dev/null; then
@@ -266,7 +282,7 @@ if (( IS_GB10 == 1 )); then
   if (( ${#CHRONY_RTCSYNC_HITS[@]} > 0 )); then
     warn "chrony 'rtcsync' is enabled in ${CHRONY_RTCSYNC_HITS[*]} — on GB10/DGX Spark this can trigger EC clock latch to 500-850 MHz under load (NVIDIA Forum #391208). Comment out 'rtcsync' and restart chrony; if clocks are already latched low, do a full AC power-off (30s unplugged)."
   elif [[ -f /etc/chrony/chrony.conf || -f /etc/chrony.conf ]]; then
-    ok "chrony rtcsync check: not enabled (safe from GB10 EC clock-latch bug #391208)"
+    ok "chrony static config heuristic: 'rtcsync' not found in standard chrony config files (note: other EC/RTC clock writers can still trigger #391208)"
   fi
 
   # 3. Live GPU graphics clock check (note: clocks.max.graphics is VBIOS max; EC latch #391208 appears as 500-850 MHz current clock under load).
@@ -275,23 +291,41 @@ if (( IS_GB10 == 1 )); then
     MAX_GR_CLK="$(printf '%s' "$CLK_LINE" | awk -F',' '{gsub(/[[:space:]]/, "", $1); print $1}')"
     CUR_GR_CLK="$(printf '%s' "$CLK_LINE" | awk -F',' '{gsub(/[[:space:]]/, "", $2); print $2}')"
     GPU_UTIL="$(printf '%s' "$CLK_LINE" | awk -F',' '{gsub(/[[:space:]]/, "", $3); print $3}')"
-    if [[ "$CUR_GR_CLK" =~ ^[0-9]+$ && "$GPU_UTIL" =~ ^[0-9]+$ ]] && (( GPU_UTIL >= 50 && CUR_GR_CLK < 1500 )); then
+    if _is_uint "$CUR_GR_CLK" && _is_uint "$GPU_UTIL" && (( GPU_UTIL >= 50 && CUR_GR_CLK < 1500 )); then
       warn "GPU graphics clock is only ${CUR_GR_CLK} MHz at ${GPU_UTIL}% utilization (VBIOS max=${MAX_GR_CLK:-?} MHz) — likely GB10 EC clock latch (#391208) or a low static clock cap; full AC power-off clears EC latch."
-    elif [[ "$MAX_GR_CLK" =~ ^[0-9]+$ ]]; then
+    elif _is_uint "$MAX_GR_CLK"; then
       ok "GPU graphics clock: VBIOS max=${MAX_GR_CLK} MHz, current=${CUR_GR_CLK:-?} MHz at ${GPU_UTIL:-?}% util (note: EC clock latch #391208 only shows under load as 500-850 MHz)"
     fi
   fi
 
-  # 4. DGX OS 7.6 kernel 7.0.0-1019 regression & cma=/kho=off cmdline check (NVIDIA Forum #383926).
+  # 4. DGX OS 7.6 kernel 7.0.0-1019 regression & cma=128M / kho=off cmdline check (NVIDIA Forum #383926).
   KREL="$(uname -r 2>/dev/null || true)"
   if [[ "$KREL" == 7.0.0-1019* ]]; then
     warn "Kernel ${KREL} detected (DGX OS 7.6 known slowdown, NVIDIA Forum #383926). Upgrade to 7.0.0-1025+ and add 'cma=128M kho=off' to kernel boot parameters."
   elif [[ "$KREL" == 7.0.0-*-nvidia* ]] && [[ -r /proc/cmdline ]]; then
     CMDLINE="$(cat /proc/cmdline 2>/dev/null || true)"
-    if [[ ! "$CMDLINE" =~ (^|[[:space:]])cma=[^[:space:]]+ || ! "$CMDLINE" =~ (^|[[:space:]])kho=off([[:space:]]|$) ]]; then
-      warn "Kernel ${KREL} is missing 'cma=128M kho=off' in /proc/cmdline (recommended on DGX OS 7.6 / 7.0.0-nvidia kernels, NVIDIA Forum #383926)."
+    CMA_VAL="$(printf '%s\n' "$CMDLINE" | tr ' ' '\n' | awk -F'=' '/^cma=/ {val=$2} END {print val}')"
+    HAS_KHO_OFF=0
+    if [[ "$CMDLINE" =~ (^|[[:space:]])kho=off([[:space:]]|$) ]]; then
+      HAS_KHO_OFF=1
+    fi
+    CMA_OK=0
+    if [[ -n "$CMA_VAL" ]]; then
+      CMA_OK="$(python3 - "$CMA_VAL" <<'PY' 2>/dev/null || echo 0
+import re, sys
+m = re.fullmatch(r'(\d+)([kKmMgG]?)', sys.argv[1].strip())
+if not m:
+    print(0); raise SystemExit
+val, unit = int(m.group(1)), m.group(2).lower()
+mult = {"": 1, "k": 1024, "m": 1024**2, "g": 1024**3}[unit]
+print(1 if val * mult >= 128 * 1024 * 1024 else 0)
+PY
+)"
+    fi
+    if (( CMA_OK != 1 || HAS_KHO_OFF != 1 )); then
+      warn "Kernel ${KREL} boot params need 'cma=128M' (>= 128M) and 'kho=off' (observed cma=${CMA_VAL:-missing}, kho=off:$([[ "$HAS_KHO_OFF" == "1" ]] && echo present || echo missing); NVIDIA Forum #383926)."
     else
-      ok "Kernel ${KREL} cmdline includes cma= and kho=off"
+      ok "Kernel ${KREL} cmdline includes cma=${CMA_VAL} (>= 128M) and kho=off"
     fi
   elif [[ -n "$KREL" ]]; then
     ok "Kernel: ${KREL}"

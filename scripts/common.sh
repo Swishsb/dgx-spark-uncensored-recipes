@@ -22,11 +22,13 @@ if [[ -f "$REPO_ROOT/.env" ]]; then
       _k="${BASH_REMATCH[1]}"
       _v="${BASH_REMATCH[2]}"
       if [[ -z "${!_k+x}" ]]; then
-        if [[ "$_v" =~ ^\"(.*)\"[[:space:]]*(#.*)?$ ]]; then
+        if [[ "$_v" =~ ^\"(([^\"\\]|\\.)*)\"[[:space:]]*(#.*)?$ ]]; then
           _v="${BASH_REMATCH[1]}"
+          _v="${_v//\\\"/\"}"
+          _v="${_v//\\\\/\\}"
           _v="${_v//\$HOME/$HOME}"
           _v="${_v//\$\{HOME\}/$HOME}"
-        elif [[ "$_v" =~ ^\'(.*)\'[[:space:]]*(#.*)?$ ]]; then
+        elif [[ "$_v" =~ ^\'([^\']*)\'[[:space:]]*(#.*)?$ ]]; then
           _v="${BASH_REMATCH[1]}"
         else
           # Strip unquoted inline comments (preceded by whitespace) and trailing whitespace
@@ -55,6 +57,20 @@ _abs_path() {
   fi
 }
 
+# Canonical non-negative decimal integer check (rejects leading-zero octal traps such as 08/09).
+_is_uint() {
+  [[ "${1:-}" =~ ^(0|[1-9][0-9]*)$ ]]
+}
+
+_short_hash() {
+  local len="${2:-10}"
+  if command -v sha256sum >/dev/null 2>&1; then
+    printf '%s' "$1" | sha256sum | cut -c1-"$len"
+  else
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.argv[1].encode()).hexdigest()[:int(sys.argv[2])])' "$1" "$len"
+  fi
+}
+
 # Active model selector: nano (Mistral 5 NemoChonk 95B) | glimmer (Muse Glimmer 1.5 30B NVFP4)
 # download.sh also accepts MODEL=all to fetch both checkpoints.
 MODEL="${MODEL:-nano}"
@@ -73,11 +89,14 @@ GLIMMER_ASSISTANT_REVISION="${GLIMMER_ASSISTANT_REVISION:-}"
 GLIMMER_MODEL_DIR="$(_abs_path "${GLIMMER_MODEL_DIR:-$HOME/models/muse-glimmer-1.5-nvfp4-abliterated}")"
 if [[ -n "${GLIMMER_ASSISTANT_DIR:-}" ]]; then
   GLIMMER_ASSISTANT_DIR="$(_abs_path "$GLIMMER_ASSISTANT_DIR")"
-elif [[ "$GLIMMER_ASSISTANT_REPO" == "meta-models/Muse-Glimmer-1.5-30B-assistant" ]]; then
+elif [[ "$GLIMMER_ASSISTANT_REPO" == "meta-models/Muse-Glimmer-1.5-30B-assistant" && -z "$GLIMMER_ASSISTANT_REVISION" ]]; then
   # Keep the optional BF16 assistant (#807) separate from the NVFP4 assistant so stale index/quant files never mix.
   GLIMMER_ASSISTANT_DIR="${GLIMMER_MODEL_DIR}/assistant-bf16"
-else
+elif [[ "$GLIMMER_ASSISTANT_REPO" == "meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant" && -z "$GLIMMER_ASSISTANT_REVISION" ]]; then
   GLIMMER_ASSISTANT_DIR="${GLIMMER_MODEL_DIR}/assistant"
+else
+  # Keep third-party or revision-pinned DFlash-2 assistants isolated from the default assistant/ directory.
+  GLIMMER_ASSISTANT_DIR="${GLIMMER_MODEL_DIR}/assistant-$(_short_hash "${GLIMMER_ASSISTANT_REPO}|${GLIMMER_ASSISTANT_REVISION}" 8)"
 fi
 GLIMMER_SERVED_NAME="${GLIMMER_SERVED_NAME:-muse-glimmer-1.5}"
 
@@ -179,6 +198,12 @@ FLARE_KV_CACHE_EXTEND="${FLARE_KV_CACHE_EXTEND:-}"
 # Lossless Nano export speedups (auto = enable when supported by installed hyperflare-recipes)
 FLARE_LM_HEAD_QUANT="${FLARE_LM_HEAD_QUANT:-auto}"
 FLARE_EXPERT_SCALE_COMPRESSION="${FLARE_EXPERT_SCALE_COMPRESSION:-auto}"
+# Track whether user explicitly passed DRAFT_HEAD_QUANT (default nvfp4 is auto-omitted when Nano drafts=0).
+_DRAFT_HEAD_QUANT_EXPLICIT=0
+if [[ -n "${DRAFT_HEAD_QUANT+x}" ]]; then
+  _DRAFT_HEAD_QUANT_EXPLICIT=1
+fi
+DRAFT_HEAD_QUANT="${DRAFT_HEAD_QUANT:-nvfp4}"
 # Nano lossless multi-thread prefill packing (0 = off, 1 = enable; requires re-export):
 #   NANO_PACKED_PREFILL=1 (--packed-prefill, #609): batch concurrent short prompts in 1 pass.
 #   NANO_MIXED_PREFILL=1  (--mixed-prefill,  #610): pack 1 prompt chunk alongside active decode/verify lanes.
@@ -187,14 +212,16 @@ NANO_MIXED_PREFILL="${NANO_MIXED_PREFILL:-0}"
 # Nano LocalSpark lossless draft-only local window (empty = off; integer >= 16, e.g. 256):
 #   Replaces paged MTP KV & draft DSA indexer scans (-17.96% KV page size; incompatible with packed/mixed prefill).
 NANO_MTP_LOCAL_WINDOW="${NANO_MTP_LOCAL_WINDOW:-}"
-# Glimmer HyperFlare defaults (#588; parallel DFlash-2 supports up to 15 drafts)
-GLIMMER_KV_DTYPE="${GLIMMER_KV_DTYPE:-fp8}"
+# Glimmer HyperFlare defaults (#588; parallel DFlash-2 supports up to 15 drafts).
+# bf16 KV matches the checkpoint's unquantized KV (kv_cache_quant_algo=null) and fits 1M ctx in ~13.9 GB on 128 GB Spark;
+# set GLIMMER_KV_DTYPE=fp8 for opt-in 2x-denser FP8 KV cache.
+GLIMMER_KV_DTYPE="${GLIMMER_KV_DTYPE:-bf16}"
 GLIMMER_FLARE_DRAFT_TOKENS="${GLIMMER_FLARE_DRAFT_TOKENS:-11}"
 
 # Opt-in HyperFlare export/serve knobs. Empty / 0 keeps current lossless defaults.
-# Prefill chunk: empty = 4096 (nano) / 2048 (glimmer). Requires re-export.
+# Prefill chunk: empty = 4096 (nano) / 2048 (glimmer). Must be a multiple of 64 (Nano vision requires >= 3136).
 FLARE_PREFILL_CHUNK_SIZE="${FLARE_PREFILL_CHUNK_SIZE:-}"
-# 1 = export with --language-model-only (omit vision weights/graphs). Requires re-export.
+# 1 = export with --language-model-only (Glimmer only; Nano's vision tower is not separable upstream). Requires re-export.
 FLARE_LANGUAGE_MODEL_ONLY="${FLARE_LANGUAGE_MODEL_ONLY:-0}"
 # Nano only: empty = default CSF/native MoE. e4m1 = 6-bit bit-exact lossless compact-sparse W2_T (#746/#786).
 # (auto / e3m1 are LOSSY 5-bit on Nano and rejected by hyperflare-export.sh.)
@@ -206,9 +233,15 @@ NANO_DENSE_QUANT="${NANO_DENSE_QUANT:-}"
 # GLIMMER_DRAFT_HEAD_QUANT=nvfp4 (#805) is only for FP8/BF16-lm_head checkpoints (redundant on satellitedown/Meta NVFP4).
 GLIMMER_DRAFT_HEAD_QUANT="${GLIMMER_DRAFT_HEAD_QUANT:-}"
 GLIMMER_DRAFT_BODY_QUANT="${GLIMMER_DRAFT_BODY_QUANT:-}"
+# Explicit persistent record selector (optional): pick any exported core record key (or .manifest.json/.path) without repeating export env vars.
+FLARE_CORE_RECORD="${FLARE_CORE_RECORD:-}"
+NANO_CORE_RECORD="${NANO_CORE_RECORD:-}"
+GLIMMER_CORE_RECORD="${GLIMMER_CORE_RECORD:-}"
 # Serve-time concurrency override (no re-export). Empty = auto (note: when an exported core has
 # concurrency > 8, hyperflare-start.sh passes that value explicitly to bypass flare run's GB10 C=8 auto-cap).
 FLARE_SERVE_MAX_CONCURRENCY="${FLARE_SERVE_MAX_CONCURRENCY:-}"
+NANO_SERVE_MAX_CONCURRENCY="${NANO_SERVE_MAX_CONCURRENCY:-}"
+GLIMMER_SERVE_MAX_CONCURRENCY="${GLIMMER_SERVE_MAX_CONCURRENCY:-}"
 # Adaptive verification at serve time: auto (default: honor exported core, which is adaptive-on) | 1/on | 0/off (--no-mtp-adaptive-verification).
 FLARE_MTP_ADAPTIVE_VERIFICATION="${FLARE_MTP_ADAPTIVE_VERIFICATION:-auto}"
 
@@ -280,6 +313,22 @@ if pcores and ecores:
 PY
 }
 
+_is_gb10_host() {
+  local arch gpu=""
+  arch="$(uname -m 2>/dev/null || true)"
+  [[ "$arch" == "aarch64" || "$arch" == "arm64" ]] || return 1
+  if command -v nvidia-smi >/dev/null 2>&1; then
+    gpu="$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -n1 | xargs || true)"
+  fi
+  if [[ "$gpu" =~ (^|[^A-Za-z0-9])GB10([^A-Za-z0-9]|$) ]]; then
+    return 0
+  fi
+  if [[ -z "$gpu" && -n "$(_detect_spark_pcores)" ]]; then
+    return 0
+  fi
+  return 1
+}
+
 _resolve_cpu_affinity() {
   case "$SPARK_CPU_AFFINITY" in
     ""|off|none)
@@ -289,13 +338,279 @@ _resolve_cpu_affinity() {
       _detect_spark_pcores
       ;;
     *)
-      if [[ ! "$SPARK_CPU_AFFINITY" =~ ^[0-9]+(-[0-9]+)?(,[0-9]+(-[0-9]+)?)*$ ]]; then
-        echo "ERROR: Invalid SPARK_CPU_AFFINITY='$SPARK_CPU_AFFINITY' (expected auto, off, or CPU list like '5-9,15-19' or '5-9')." >&2
+      if ! python3 - "$SPARK_CPU_AFFINITY" "${CPU_ONLINE_FILE:-/sys/devices/system/cpu/online}" <<'PY'
+import os, re, sys
+
+spec, online_path = sys.argv[1], sys.argv[2]
+
+def parse_cpuset(text):
+    cpus = set()
+    for part in text.strip().split(","):
+        part = part.strip()
+        if not part:
+            return None
+        if "-" in part:
+            pieces = part.split("-")
+            if len(pieces) != 2 or not all(re.fullmatch(r"(0|[1-9][0-9]*)", x) for x in pieces):
+                return None
+            a, b = int(pieces[0]), int(pieces[1])
+            if a > b:
+                return None
+            cpus.update(range(a, b + 1))
+        else:
+            if not re.fullmatch(r"(0|[1-9][0-9]*)", part):
+                return None
+            cpus.add(int(part))
+    return cpus
+
+req = parse_cpuset(spec)
+if not req:
+    sys.stderr.write(f"ERROR: Invalid SPARK_CPU_AFFINITY='{spec}' (expected auto, off, or ascending CPU list like '5-9,15-19').\n")
+    sys.exit(1)
+
+avail = None
+if os.path.isfile(online_path):
+    try:
+        with open(online_path, "r", encoding="utf-8") as f:
+            avail = parse_cpuset(f.read())
+    except OSError:
+        avail = None
+if avail is None:
+    cnt = os.cpu_count()
+    if cnt and cnt > 0:
+        avail = set(range(cnt))
+
+if avail is not None:
+    missing = sorted(req - avail)
+    if missing:
+        sys.stderr.write(f"ERROR: SPARK_CPU_AFFINITY='{spec}' references offline/nonexistent CPU(s): {missing}.\n")
+        sys.exit(1)
+PY
+      then
         return 1
       fi
       printf '%s' "$SPARK_CPU_AFFINITY"
       ;;
   esac
+}
+
+# Validate FLARE_KV_CACHE_EXTEND against upstream helios/src/runtime_core/limits.rs & memory.rs.
+_validate_kv_cache_extend() {
+  local val="$1"
+  [[ -n "$val" ]] || return 0
+  local lower
+  lower="$(printf '%s' "$val" | tr '[:upper:]' '[:lower:]')"
+  case "$lower" in
+    off|auto)
+      return 0
+      ;;
+    ram)
+      if _is_gb10_host; then
+        echo "ERROR: FLARE_KV_CACHE_EXTEND=ram requires a discrete GPU and is rejected by HyperFlare on integrated/UMA GB10 (helios/src/runtime_core/memory.rs)." >&2
+        return 1
+      fi
+      return 0
+      ;;
+    *)
+      if [[ ! "$val" =~ ^[1-9][0-9]*[kKmM]?$ ]]; then
+        echo "ERROR: Invalid FLARE_KV_CACHE_EXTEND='$val' (expected off, auto, ram [discrete GPU only], or positive token count like 512k/2M; 0 and G suffixes are rejected upstream)." >&2
+        return 1
+      fi
+      return 0
+      ;;
+  esac
+}
+
+# Validate EXTRA_FLARE_ARGS using shlex.split (consistent between hyperflare-start.sh and llama-swap-start.sh).
+_split_extra_flare_args() {
+  local raw="${1:-}"
+  [[ -n "$raw" ]] || return 0
+  python3 - "$raw" <<'PY'
+import shlex, sys
+try:
+    parts = shlex.split(sys.argv[1])
+except ValueError as exc:
+    sys.stderr.write(f"ERROR: Invalid EXTRA_FLARE_ARGS quoting: {exc}\n")
+    sys.exit(1)
+for p in parts:
+    sys.stdout.buffer.write(p.encode("utf-8") + b"\0")
+PY
+}
+
+# Check whether EXTRA_FLARE_ARGS (or a given prefix-cache memory size) configures a prefix-cache offload tier.
+_has_prefix_cache_offload_tier() {
+  local extra="${1:-}" prefix_mem="${2:-}"
+  if [[ -n "$prefix_mem" && "$prefix_mem" != "0" ]]; then
+    return 0
+  fi
+  if [[ -n "$extra" ]]; then
+    local tok
+    while IFS= read -r -d '' tok; do
+      case "$tok" in
+        --prefix-cache-memory|--prefix-cache-memory=*|--prefix-cache-disk|--prefix-cache-disk=*|--prefix-cache-pool|--prefix-cache-pool=*)
+          return 0
+          ;;
+      esac
+    done < <(_split_extra_flare_args "$extra")
+  fi
+  return 1
+}
+
+# Validate runtime overrides against core metadata (flare inspect --json and/or recorded manifest) BEFORE stopping live services.
+_validate_runtime_core_compat() {
+  local flare_bin="$1" package_path="$2" manifest_path="$3" rec_conc="$4" rec_mtp="$5" model_hint="$6" req_conc="$7" req_drafts="$8" adaptive_mode="$9" kv_codec="${10}"
+  python3 - "$flare_bin" "$package_path" "$manifest_path" "$rec_conc" "$rec_mtp" "$model_hint" "$req_conc" "$req_drafts" "$adaptive_mode" "$kv_codec" <<'PY'
+import json, os, subprocess, sys
+
+flare_bin, pkg, manifest_path, rec_conc, rec_mtp, model_hint, req_conc_s, req_drafts_s, adaptive_mode, kv_codec = sys.argv[1:]
+req_conc = int(req_conc_s) if req_conc_s else None
+req_drafts = int(req_drafts_s) if req_drafts_s != "" else None
+
+manifest = {}
+if manifest_path and os.path.isfile(manifest_path):
+    try:
+        with open(manifest_path, "r", encoding="utf-8") as f:
+            loaded = json.load(f)
+            if isinstance(loaded, dict):
+                manifest = loaded
+    except Exception:
+        manifest = {}
+
+inspect_data = None
+if flare_bin and os.path.isfile(pkg):
+    try:
+        proc = subprocess.run(
+            [flare_bin, "inspect", pkg, "--json"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            parsed = json.loads(proc.stdout)
+            if isinstance(parsed, dict) and ("model" in parsed or "speculation" in parsed or "ranks" in parsed):
+                inspect_data = parsed
+    except Exception:
+        inspect_data = None
+
+# 1. Concurrency check
+max_active = None
+if inspect_data and isinstance(inspect_data.get("model"), dict):
+    ma = inspect_data["model"].get("max_active")
+    if isinstance(ma, int) and ma > 0:
+        max_active = ma
+if max_active is None and isinstance(manifest.get("max_concurrency"), int) and manifest["max_concurrency"] > 0:
+    max_active = manifest["max_concurrency"]
+if max_active is None and rec_conc.isdigit() and int(rec_conc) > 0:
+    max_active = int(rec_conc)
+
+if req_conc is not None and max_active is not None and req_conc > max_active:
+    sys.stderr.write(
+        f"ERROR: Requested serve concurrency ({req_conc}) exceeds this core's captured maximum ({max_active}). "
+        f"Re-export with FLARE_MAX_CONCURRENCY>={req_conc} or lower serve concurrency.\n"
+    )
+    sys.exit(1)
+
+# 2. Draft depth & ordinary execution graph check
+max_captured_drafts = None
+captured_depths = None
+has_ordinary = None
+
+if inspect_data:
+    spec = inspect_data.get("speculation") if isinstance(inspect_data.get("speculation"), dict) else {}
+    widths = [int(w) for w in (spec.get("widths") or []) if isinstance(w, int)]
+    depths_raw = spec.get("captured_draft_depths") or []
+    depths = [int(d["draft_tokens"]) for d in depths_raw if isinstance(d, dict) and isinstance(d.get("draft_tokens"), int)]
+    ranks = inspect_data.get("ranks") or []
+    exec_graphs = []
+    if ranks and isinstance(ranks[0], dict) and isinstance(ranks[0].get("execution_graphs"), list):
+        exec_graphs = ranks[0]["execution_graphs"]
+    if exec_graphs:
+        has_ordinary = any(
+            isinstance(g, dict) and g.get("kind") == "decode" and g.get("speculation_enabled") is False
+            for g in exec_graphs
+        )
+        if not depths:
+            depths = sorted({
+                int(g["draft_tokens"])
+                for g in exec_graphs
+                if isinstance(g, dict) and isinstance(g.get("draft_tokens"), int) and g["draft_tokens"] > 0
+            })
+    if depths:
+        captured_depths = sorted(set(depths))
+        max_captured_drafts = max(captured_depths)
+    elif widths:
+        max_captured_drafts = max(max(widths) - 1, 0)
+        captured_depths = sorted({w - 1 for w in widths if w > 1})
+    else:
+        max_captured_drafts = 0
+        captured_depths = []
+        if has_ordinary is None:
+            has_ordinary = True
+
+if max_captured_drafts is None:
+    rec_k = manifest.get("draft_tokens") if isinstance(manifest.get("draft_tokens"), int) else (int(rec_mtp) if rec_mtp.isdigit() else None)
+    if rec_k is not None:
+        max_captured_drafts = rec_k
+        include_no_mtp = bool(manifest.get("include_no_mtp", False))
+        has_ordinary = (rec_k == 0) or include_no_mtp
+        eff_model = manifest.get("model") or model_hint
+        if rec_k == 0:
+            captured_depths = []
+        elif eff_model == "glimmer":
+            captured_depths = [rec_k]
+        else:
+            # Nano captures adaptive widths up to k (at k=7: widths 1,2,3,4,5,8 -> depths 1,2,3,4,7)
+            captured_depths = sorted({d for d in (1, 2, 3, 4, rec_k) if 0 < d <= rec_k})
+
+if has_ordinary is None and manifest:
+    rec_k = manifest.get("draft_tokens")
+    if isinstance(rec_k, int):
+        has_ordinary = (rec_k == 0) or bool(manifest.get("include_no_mtp", False))
+
+if req_drafts is not None:
+    if req_drafts == 0:
+        if has_ordinary is False:
+            sys.stderr.write(
+                "ERROR: Requested draft tokens = 0, but this core is MTP-only (no ordinary W=1 decode graphs captured). "
+                "Re-export with draft tokens = 0 or --include-no-mtp.\n"
+            )
+            sys.exit(1)
+    else:
+        if max_captured_drafts is not None and req_drafts > max_captured_drafts:
+            sys.stderr.write(
+                f"ERROR: Requested draft tokens ({req_drafts}) exceeds this core's captured maximum ({max_captured_drafts}).\n"
+            )
+            sys.exit(1)
+        if captured_depths is not None:
+            if not any(0 < d <= req_drafts for d in captured_depths):
+                sys.stderr.write(
+                    f"ERROR: No captured speculative graph fits requested draft tokens ({req_drafts}); "
+                    f"captured draft depths are {captured_depths}.\n"
+                )
+                sys.exit(1)
+            eff_model = manifest.get("model") or model_hint
+            if eff_model == "glimmer" and req_drafts not in captured_depths:
+                sys.stderr.write(
+                    f"ERROR: Requested Glimmer draft tokens ({req_drafts}) is not captured in this core "
+                    f"(captured draft depths: {captured_depths}; Glimmer exports capture only {{0, k}}).\n"
+                )
+                sys.exit(1)
+    if adaptive_mode in ("1", "on", "0", "off") and max_captured_drafts == 0:
+        sys.stderr.write(
+            f"ERROR: FLARE_MTP_ADAPTIVE_VERIFICATION={adaptive_mode} requires a core captured with speculation (this core has draft tokens = 0).\n"
+        )
+        sys.exit(1)
+
+# 3. GPU KV codec vs --no-gpu-kv-codec export compatibility
+if kv_codec == "gpu" and manifest.get("no_gpu_kv_codec") is True:
+    sys.stderr.write(
+        "ERROR: FLARE_LOSSLESS_KV_COMPRESSION=gpu cannot be used with a core exported with --no-gpu-kv-codec. "
+        "Re-export with FLARE_NO_GPU_KV_CODEC=0 or use FLARE_LOSSLESS_KV_COMPRESSION=off|cpu.\n"
+    )
+    sys.exit(1)
+PY
 }
 
 # Enforce mutual exclusion across GPU inference engines on shared 128 GB unified memory.
@@ -331,64 +646,361 @@ _assert_no_other_engines() {
   fi
 }
 
-_flare_core_record_key_for() {
-  local model="$1"
-  local key=""
-  if [[ "$model" == "nano" ]]; then
-    key="nano-${FLARE_MODE}"
-    if [[ -n "$NANO_MOE_W2_COMPACT" ]]; then
-      key="${key}-w2-${NANO_MOE_W2_COMPACT}"
-    fi
-    if [[ -n "$NANO_DENSE_QUANT" ]]; then
-      key="${key}-dense-${NANO_DENSE_QUANT}"
-    fi
-    if [[ "$NANO_PACKED_PREFILL" == "1" ]]; then
-      key="${key}-packedpf"
-    fi
-    if [[ "$NANO_MIXED_PREFILL" == "1" ]]; then
-      key="${key}-mixedpf"
-    fi
-    if [[ -n "$NANO_MTP_LOCAL_WINDOW" ]]; then
-      key="${key}-mtpw-${NANO_MTP_LOCAL_WINDOW}"
-    fi
-  elif [[ "$model" == "glimmer" ]]; then
-    key="glimmer-${GLIMMER_KV_DTYPE}"
-    if [[ "$GLIMMER_ASSISTANT_REPO" == "meta-models/Muse-Glimmer-1.5-30B-assistant" ]]; then
-      key="${key}-asst-bf16"
-    elif [[ "$GLIMMER_ASSISTANT_DIR" != "${GLIMMER_MODEL_DIR}/assistant" ]]; then
-      key="${key}-asst-custom"
-    fi
-    if [[ -n "$GLIMMER_DRAFT_HEAD_QUANT" ]]; then
-      key="${key}-dhead-${GLIMMER_DRAFT_HEAD_QUANT}"
-    fi
-    if [[ -n "$GLIMMER_DRAFT_BODY_QUANT" ]]; then
-      key="${key}-dbody-${GLIMMER_DRAFT_BODY_QUANT}"
-    fi
-    if [[ -n "$FLARE_SPEC_GRAPH_BUDGET" ]]; then
-      key="${key}-gbudget-${FLARE_SPEC_GRAPH_BUDGET}"
-    fi
-  else
-    echo "ERROR: _flare_core_record_key_for expected nano or glimmer, got '$model'." >&2
+_nano_mode_default_k() {
+  case "$FLARE_MODE" in
+    OPT1)  printf '5' ;;
+    OPT2a) printf '3' ;;
+    OPT3)  printf '7' ;;
+    *)
+      echo "ERROR: Unknown FLARE_MODE='$FLARE_MODE' (expected OPT1, OPT2a, or OPT3)." >&2
+      return 1
+      ;;
+  esac
+}
+
+_nano_export_draft_tokens() {
+  local def_k k
+  def_k="$(_nano_mode_default_k)" || return 1
+  k="${MTP_DRAFT_TOKENS:-$def_k}"
+  if ! _is_uint "$k" || (( k > 7 )); then
+    echo "ERROR: Invalid Nano draft token count '$k' (expected canonical integer 0..7)." >&2
     return 1
   fi
-  if [[ "$FLARE_LANGUAGE_MODEL_ONLY" == "1" ]]; then
-    key="${key}-text"
+  printf '%s' "$k"
+}
+
+_glimmer_export_draft_tokens() {
+  local k="$GLIMMER_FLARE_DRAFT_TOKENS"
+  if ! _is_uint "$k" || (( k > 15 )); then
+    echo "ERROR: Invalid GLIMMER_FLARE_DRAFT_TOKENS='$k' (expected canonical integer 0..15)." >&2
+    return 1
   fi
-  if [[ -n "$FLARE_PREFILL_CHUNK_SIZE" ]]; then
-    key="${key}-chunk-${FLARE_PREFILL_CHUNK_SIZE}"
+  printf '%s' "$k"
+}
+
+# Cached probe of installed ignition capabilities so auto-resolved flags enter the canonical manifest/key consistently.
+_IGN_TOP_HELP_CACHED=""
+_IGN_TOP_HELP_DONE=0
+_IGN_NANO_HELP_CACHED=""
+_IGN_NANO_HELP_DONE=0
+
+_flare_get_ignition_top_help() {
+  if (( _IGN_TOP_HELP_DONE == 0 )); then
+    local ign="$FLARE_ROOT/recipes/.venv/bin/ignition"
+    if [[ -x "$ign" ]]; then
+      _IGN_TOP_HELP_CACHED="$("$ign" export --help 2>&1 || true)"
+    fi
+    _IGN_TOP_HELP_DONE=1
   fi
-  if [[ "$FLARE_MAX_CONCURRENCY" != "4" ]]; then
-    key="${key}-c${FLARE_MAX_CONCURRENCY}"
+  printf '%s' "$_IGN_TOP_HELP_CACHED"
+}
+
+_flare_get_ignition_nano_help() {
+  if (( _IGN_NANO_HELP_DONE == 0 )); then
+    local ign="$FLARE_ROOT/recipes/.venv/bin/ignition"
+    if [[ -x "$ign" ]]; then
+      _IGN_NANO_HELP_CACHED="$("$ign" export nemochonk-nano --help 2>&1 || true)"
+    fi
+    _IGN_NANO_HELP_DONE=1
   fi
-  if [[ "$FLARE_SPEC_TOKEN_CAPACITY" != "64" ]]; then
-    key="${key}-cap${FLARE_SPEC_TOKEN_CAPACITY}"
+  printf '%s' "$_IGN_NANO_HELP_CACHED"
+}
+
+_flare_effective_no_gpu_kv_codec() {
+  case "$FLARE_NO_GPU_KV_CODEC" in
+    1|on)  printf '1' ;;
+    0|off) printf '0' ;;
+    auto)
+      local ign="$FLARE_ROOT/recipes/.venv/bin/ignition"
+      if [[ -x "$ign" ]]; then
+        local h
+        h="$(_flare_get_ignition_top_help)"
+        if grep -Fq -- "--no-gpu-kv-codec" <<< "$h"; then
+          printf '1'
+        else
+          printf '0'
+        fi
+      else
+        printf 'auto'
+      fi
+      ;;
+    *)
+      echo "ERROR: Unknown FLARE_NO_GPU_KV_CODEC='$FLARE_NO_GPU_KV_CODEC' (expected auto, 1/on, or 0/off)." >&2
+      return 1
+      ;;
+  esac
+}
+
+_flare_effective_nano_lm_head() {
+  case "$FLARE_LM_HEAD_QUANT" in
+    bf12) printf 'bf12' ;;
+    off)  printf 'bf16' ;;
+    auto)
+      local ign="$FLARE_ROOT/recipes/.venv/bin/ignition"
+      if [[ -x "$ign" ]]; then
+        local h
+        h="$(_flare_get_ignition_nano_help)"
+        if grep -Fq -- "--lm-head-quantization" <<< "$h"; then
+          printf 'bf12'
+        else
+          printf 'bf16'
+        fi
+      else
+        printf 'auto'
+      fi
+      ;;
+    *)
+      echo "ERROR: Unknown FLARE_LM_HEAD_QUANT='$FLARE_LM_HEAD_QUANT' (expected auto, bf12, or off)." >&2
+      return 1
+      ;;
+  esac
+}
+
+_flare_effective_nano_expert_scale() {
+  if [[ -n "$NANO_MOE_W2_COMPACT" ]]; then
+    printf 'w2-%s' "$NANO_MOE_W2_COMPACT"
+    return 0
   fi
-  if [[ "$FLARE_NO_GPU_KV_CODEC" == "1" || "$FLARE_NO_GPU_KV_CODEC" == "on" ]]; then
-    key="${key}-nogpukv"
-  elif [[ "$FLARE_NO_GPU_KV_CODEC" == "0" || "$FLARE_NO_GPU_KV_CODEC" == "off" ]]; then
-    key="${key}-gpukv"
+  case "$FLARE_EXPERT_SCALE_COMPRESSION" in
+    csf|native) printf '%s' "$FLARE_EXPERT_SCALE_COMPRESSION" ;;
+    off)        printf 'native' ;;
+    auto)
+      local ign="$FLARE_ROOT/recipes/.venv/bin/ignition"
+      if [[ -x "$ign" ]]; then
+        local h
+        h="$(_flare_get_ignition_nano_help)"
+        if grep -Fq -- "--expert-scale-compression" <<< "$h"; then
+          printf 'csf'
+        else
+          printf 'native'
+        fi
+      else
+        printf 'auto'
+      fi
+      ;;
+    *)
+      echo "ERROR: Unknown FLARE_EXPERT_SCALE_COMPRESSION='$FLARE_EXPERT_SCALE_COMPRESSION' (expected auto, csf, native, or off)." >&2
+      return 1
+      ;;
+  esac
+}
+
+# Build canonical JSON manifest of all export-affecting inputs (hashed into the core record key so distinct exports never collide).
+_flare_core_manifest_json() {
+  local model="$1"
+  local eff_no_gpu_kv
+  eff_no_gpu_kv="$(_flare_effective_no_gpu_kv_codec)" || return 1
+  if [[ "$model" == "nano" ]]; then
+    local nano_k eff_lmh eff_esc eff_dhead chunk
+    nano_k="$(_nano_export_draft_tokens)" || return 1
+    eff_lmh="$(_flare_effective_nano_lm_head)" || return 1
+    eff_esc="$(_flare_effective_nano_expert_scale)" || return 1
+    if (( nano_k == 0 )); then
+      eff_dhead="none"
+    else
+      eff_dhead="${DRAFT_HEAD_QUANT:-none}"
+    fi
+    chunk="${FLARE_PREFILL_CHUNK_SIZE:-4096}"
+    python3 - \
+      "$NANO_HF_REPO" "$NANO_HF_REVISION" "$NANO_MODEL_DIR" \
+      "$FLARE_MODE" "$nano_k" "$eff_dhead" "$eff_lmh" "$eff_esc" \
+      "$NANO_MOE_W2_COMPACT" "$NANO_DENSE_QUANT" "$NANO_PACKED_PREFILL" "$NANO_MIXED_PREFILL" "$NANO_MTP_LOCAL_WINDOW" \
+      "$FLARE_MAX_CONCURRENCY" "$FLARE_IMAGE_CONCURRENCY" "$chunk" "$FLARE_SPEC_TOKEN_CAPACITY" \
+      "$FLARE_AUTOTUNE_EFFORT" "$FLARE_LOCK_GPU_CLOCKS" "$eff_no_gpu_kv" <<'PY'
+import json, sys
+(hf_repo, hf_rev, model_dir, mode, k, dhead, lmh, esc,
+ w2c, dense, packed, mixed, mtpw, max_c, img_c, chunk, cap,
+ autotune, lock_clk, no_gpu_kv) = sys.argv[1:]
+k_i = int(k)
+lossless_target = (mode == "OPT1" and dense == "" and w2c in ("", "e4m1"))
+obj = {
+    "schema": 1,
+    "model": "nano",
+    "hf_repo": hf_repo,
+    "hf_revision": hf_rev,
+    "model_dir": model_dir,
+    "flare_mode": mode,
+    "draft_tokens": k_i,
+    "draft_head_quant": dhead,
+    "lm_head_quant": lmh,
+    "expert_scale_compression": esc,
+    "moe_w2_compact": w2c,
+    "dense_quant": dense,
+    "packed_prefill": packed == "1",
+    "mixed_prefill": mixed == "1",
+    "mtp_local_window": int(mtpw) if mtpw.isdigit() else None,
+    "language_model_only": False,
+    "max_concurrency": int(max_c),
+    "image_concurrency": int(img_c),
+    "prefill_chunk_size": int(chunk),
+    "spec_token_capacity": int(cap),
+    "include_no_mtp": False,
+    "autotune_effort": autotune,
+    "lock_gpu_clocks": lock_clk == "1",
+    "no_gpu_kv_codec": (True if no_gpu_kv == "1" else (False if no_gpu_kv == "0" else "auto")),
+    "lossless_target": lossless_target,
+    "lossless_kv": True,
+}
+print(json.dumps(obj, sort_keys=True, separators=(",", ":")))
+PY
+  elif [[ "$model" == "glimmer" ]]; then
+    local glimmer_k chunk
+    glimmer_k="$(_glimmer_export_draft_tokens)" || return 1
+    chunk="${FLARE_PREFILL_CHUNK_SIZE:-2048}"
+    python3 - \
+      "$GLIMMER_HF_REPO" "$GLIMMER_HF_REVISION" "$GLIMMER_MODEL_DIR" \
+      "$GLIMMER_KV_DTYPE" "$glimmer_k" \
+      "$GLIMMER_ASSISTANT_REPO" "$GLIMMER_ASSISTANT_REVISION" "$GLIMMER_ASSISTANT_DIR" \
+      "$GLIMMER_DRAFT_HEAD_QUANT" "$GLIMMER_DRAFT_BODY_QUANT" "$FLARE_SPEC_GRAPH_BUDGET" \
+      "$FLARE_LANGUAGE_MODEL_ONLY" "$FLARE_MAX_CONCURRENCY" "$FLARE_IMAGE_CONCURRENCY" "$chunk" "$FLARE_SPEC_TOKEN_CAPACITY" \
+      "$FLARE_AUTOTUNE_EFFORT" "$FLARE_LOCK_GPU_CLOCKS" "$eff_no_gpu_kv" <<'PY'
+import json, sys
+(hf_repo, hf_rev, model_dir, kv_dtype, k, asst_repo, asst_rev, asst_dir,
+ dhead, dbody, gbudget, text_only, max_c, img_c, chunk, cap,
+ autotune, lock_clk, no_gpu_kv) = sys.argv[1:]
+k_i = int(k)
+is_text = text_only == "1"
+obj = {
+    "schema": 1,
+    "model": "glimmer",
+    "hf_repo": hf_repo,
+    "hf_revision": hf_rev,
+    "model_dir": model_dir,
+    "kv_dtype": kv_dtype,
+    "draft_tokens": k_i,
+    "assistant_repo": asst_repo if k_i > 0 else "",
+    "assistant_revision": asst_rev if k_i > 0 else "",
+    "assistant_dir": asst_dir if k_i > 0 else "",
+    "draft_head_quant": dhead if k_i > 0 else "",
+    "draft_body_quant": dbody if k_i > 0 else "",
+    "spec_graph_budget": int(gbudget) if (k_i > 0 and gbudget.isdigit()) else None,
+    "language_model_only": is_text,
+    "max_concurrency": int(max_c),
+    "image_concurrency": None if is_text else int(img_c),
+    "prefill_chunk_size": int(chunk),
+    "spec_token_capacity": int(cap),
+    "include_no_mtp": False,
+    "autotune_effort": autotune,
+    "lock_gpu_clocks": lock_clk == "1",
+    "no_gpu_kv_codec": (True if no_gpu_kv == "1" else (False if no_gpu_kv == "0" else "auto")),
+    "lossless_target": True,
+    "lossless_kv": kv_dtype == "bf16",
+}
+print(json.dumps(obj, sort_keys=True, separators=(",", ":")))
+PY
+  else
+    echo "ERROR: _flare_core_manifest_json expected nano or glimmer, got '$model'." >&2
+    return 1
   fi
-  printf '%s' "$key"
+}
+
+_flare_core_record_key_for() {
+  local model="$1"
+  local manifest_json h prefix
+  manifest_json="$(_flare_core_manifest_json "$model")" || return 1
+  h="$(_short_hash "$manifest_json" 10)"
+  if [[ "$model" == "nano" ]]; then
+    prefix="nano-${FLARE_MODE}"
+  else
+    prefix="glimmer-${GLIMMER_KV_DTYPE}"
+  fi
+  printf '%s-%s' "$prefix" "$h"
+}
+
+# Legacy baseline key compatibility (pre-manifest records such as core-nano-OPT1.path / core-glimmer-fp8.path).
+_flare_legacy_baseline_key_for() {
+  local model="$1"
+  if [[ "$FLARE_MAX_CONCURRENCY" != "4" || "$FLARE_IMAGE_CONCURRENCY" != "2" || "$FLARE_SPEC_TOKEN_CAPACITY" != "64" || "$FLARE_AUTOTUNE_EFFORT" != "audit" || "$FLARE_LOCK_GPU_CLOCKS" != "0" || "$FLARE_LANGUAGE_MODEL_ONLY" != "0" || -n "$FLARE_PREFILL_CHUNK_SIZE" ]]; then
+    return 1
+  fi
+  if [[ "$FLARE_NO_GPU_KV_CODEC" != "auto" && "$FLARE_NO_GPU_KV_CODEC" != "0" && "$FLARE_NO_GPU_KV_CODEC" != "off" ]]; then
+    return 1
+  fi
+  if [[ "$model" == "nano" ]]; then
+    local def_k k
+    def_k="$(_nano_mode_default_k)" || return 1
+    k="$(_nano_export_draft_tokens)" || return 1
+    if [[ "$NANO_HF_REPO" != "OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored" || -n "$NANO_HF_REVISION" || "$k" != "$def_k" || "$DRAFT_HEAD_QUANT" != "nvfp4" || "$FLARE_LM_HEAD_QUANT" != "auto" || "$FLARE_EXPERT_SCALE_COMPRESSION" != "auto" || -n "$NANO_MOE_W2_COMPACT" || -n "$NANO_DENSE_QUANT" || "$NANO_PACKED_PREFILL" != "0" || "$NANO_MIXED_PREFILL" != "0" || -n "$NANO_MTP_LOCAL_WINDOW" ]]; then
+      return 1
+    fi
+    printf 'nano-%s' "$FLARE_MODE"
+    return 0
+  elif [[ "$model" == "glimmer" ]]; then
+    local k
+    k="$(_glimmer_export_draft_tokens)" || return 1
+    if [[ "$GLIMMER_HF_REPO" != "satellitedown/Muse-Glimmer-1.5-30B-NVFP4-Abliterated" || -n "$GLIMMER_HF_REVISION" || "$k" != "11" || "$GLIMMER_ASSISTANT_REPO" != "meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant" || -n "$GLIMMER_ASSISTANT_REVISION" || -n "$GLIMMER_DRAFT_HEAD_QUANT" || -n "$GLIMMER_DRAFT_BODY_QUANT" || -n "$FLARE_SPEC_GRAPH_BUDGET" ]]; then
+      return 1
+    fi
+    printf 'glimmer-%s' "$GLIMMER_KV_DTYPE"
+    return 0
+  fi
+  return 1
+}
+
+# Resolve an explicit record key (e.g. nano-OPT1-a1b2c3d4e5) or canonical computed key (with explicit legacy baseline fallback).
+# Sets RESOLVED_RECORD_KEY, RESOLVED_CORE_PATH, RESOLVED_MANIFEST_PATH, RESOLVED_MTP_PATH, RESOLVED_CONC_PATH.
+_flare_resolve_record_files() {
+  local model="$1" explicit_rec="${2:-}"
+  RESOLVED_RECORD_KEY=""
+  RESOLVED_CORE_PATH=""
+  RESOLVED_MANIFEST_PATH=""
+  RESOLVED_MTP_PATH=""
+  RESOLVED_CONC_PATH=""
+
+  if [[ -n "$explicit_rec" ]]; then
+    local key="$explicit_rec"
+    if [[ -f "$explicit_rec" && "$explicit_rec" == *.path ]]; then
+      local base
+      base="$(basename "$explicit_rec" .path)"
+      key="${base#core-}"
+    elif [[ -f "$explicit_rec" && "$explicit_rec" == *.manifest.json ]]; then
+      local base
+      base="$(basename "$explicit_rec" .manifest.json)"
+      key="${base#core-}"
+    fi
+    RESOLVED_RECORD_KEY="$key"
+    RESOLVED_MANIFEST_PATH="$FLARE_ROOT/core-${key}.manifest.json"
+    RESOLVED_MTP_PATH="$FLARE_ROOT/core-${key}.mtp"
+    RESOLVED_CONC_PATH="$FLARE_ROOT/core-${key}.concurrency"
+    if [[ -f "$FLARE_ROOT/core-${key}.path" ]]; then
+      local p
+      p="$(head -n 1 "$FLARE_ROOT/core-${key}.path" | tr -d '\r\n')"
+      if [[ -n "$p" && -f "$p" ]]; then
+        RESOLVED_CORE_PATH="$p"
+      fi
+    fi
+    return 0
+  fi
+
+  local key
+  key="$(_flare_core_record_key_for "$model")" || return 1
+  RESOLVED_RECORD_KEY="$key"
+  RESOLVED_MANIFEST_PATH="$FLARE_ROOT/core-${key}.manifest.json"
+  RESOLVED_MTP_PATH="$FLARE_ROOT/core-${key}.mtp"
+  RESOLVED_CONC_PATH="$FLARE_ROOT/core-${key}.concurrency"
+  if [[ -f "$FLARE_ROOT/core-${key}.path" ]]; then
+    local p
+    p="$(head -n 1 "$FLARE_ROOT/core-${key}.path" | tr -d '\r\n')"
+    if [[ -n "$p" && -f "$p" ]]; then
+      RESOLVED_CORE_PATH="$p"
+      return 0
+    fi
+  fi
+
+  local legacy_key
+  if legacy_key="$(_flare_legacy_baseline_key_for "$model" 2>/dev/null)" && [[ -f "$FLARE_ROOT/core-${legacy_key}.path" ]]; then
+    local lp
+    lp="$(head -n 1 "$FLARE_ROOT/core-${legacy_key}.path" | tr -d '\r\n')"
+    if [[ -n "$lp" && -f "$lp" ]]; then
+      echo "[INFO] Falling back to legacy core record '${legacy_key}' ($FLARE_ROOT/core-${legacy_key}.path); re-export to generate canonical manifest '${key}'." >&2
+      RESOLVED_RECORD_KEY="$legacy_key"
+      RESOLVED_CORE_PATH="$lp"
+      RESOLVED_MANIFEST_PATH="$FLARE_ROOT/core-${legacy_key}.manifest.json"
+      RESOLVED_MTP_PATH="$FLARE_ROOT/core-${legacy_key}.mtp"
+      RESOLVED_CONC_PATH="$FLARE_ROOT/core-${legacy_key}.concurrency"
+    fi
+  fi
+  return 0
 }
 
 # Optional llama-swap on-demand model auto-swapper (wraps exported HyperFlare cores on :8000/v1)
