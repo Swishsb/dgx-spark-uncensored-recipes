@@ -209,7 +209,26 @@ FLARE_NO_GPU_KV_CODEC="${FLARE_NO_GPU_KV_CODEC:-auto}"
 FLARE_LOSSLESS_KV_COMPRESSION="${FLARE_LOSSLESS_KV_COMPRESSION:-off}"
 FLARE_KV_CACHE_EXTEND="${FLARE_KV_CACHE_EXTEND:-}"
 # Serve-time host RAM prefix-cache budget (empty = upstream default; accepts parse_size units like 8G, 1.5G, 8GiB, 512M, or 0).
+# NOTE (GB10 UMA): Pair FLARE_PREFIX_CACHE_MEMORY with FLARE_LOSSLESS_KV_COMPRESSION=cpu (2-3x lossless ZKV1 on CPU, 0 GPU SMs)
+# or use FLARE_PREFIX_CACHE_DISK on NVMe — uncompressed RAM offload subtracts directly from GB10 on-GPU KV cache (memory.rs:4215).
 FLARE_PREFIX_CACHE_MEMORY="${FLARE_PREFIX_CACHE_MEMORY:-}"
+# Serve-time NVMe disk prefix cache (io_uring + O_DIRECT; survives restarts & llama-swap Nano<->Glimmer swaps without stealing UMA KV):
+FLARE_PREFIX_CACHE_DISK="${FLARE_PREFIX_CACHE_DISK:-}"
+FLARE_PREFIX_CACHE_DISK_LIMIT="${FLARE_PREFIX_CACHE_DISK_LIMIT:-}"
+# Drain DRAM/prefix cache to disk/pool on shutdown (on, off, 0, or duration like 30s/2m; emitted with '=' per cli.rs:1866).
+FLARE_PREFIX_CACHE_DRAIN_ON_SHUTDOWN="${FLARE_PREFIX_CACHE_DRAIN_ON_SHUTDOWN:-}"
+# Expire host/disk prefix-cache records since last use (off or duration like 24h).
+FLARE_PREFIX_CACHE_MAX_AGE="${FLARE_PREFIX_CACHE_MAX_AGE:-}"
+# Shared KV cache capacity override (empty = upstream auto; auto|memory|context|concurrency|<positive token count>).
+FLARE_KV_CACHE_LIMIT="${FLARE_KV_CACHE_LIMIT:-}"
+# Native CUDA VMM Level-2 idle sleep (empty/off, or whole-second duration >= 1s like 10m/300s; Level 2 auto-selected on GB10 UMA).
+FLARE_SLEEP_ON_IDLE="${FLARE_SLEEP_ON_IDLE:-}"
+# Auto-wake sleeping server on incoming request (empty = upstream default, 1/on = --wake-on-request, 0/off = --no-wake-on-request).
+FLARE_WAKE_ON_REQUEST="${FLARE_WAKE_ON_REQUEST:-}"
+# mDNS LAN advertisement (0 = pass --no-advertise when supported to avoid idle mdns-sd multicast threads; 1 = advertise).
+FLARE_ADVERTISE="${FLARE_ADVERTISE:-0}"
+# Trim glibc per-thread malloc arenas on 20-core GB10 UMA (1 = MALLOC_ARENA_MAX=4 + 64 KiB mmap/trim thresholds; 0 = glibc defaults).
+SPARK_MALLOC_TRIM="${SPARK_MALLOC_TRIM:-1}"
 # Nano-specific export draft count (takes precedence over legacy MTP_DRAFT_TOKENS; decoupled from Glimmer).
 NANO_FLARE_DRAFT_TOKENS="${NANO_FLARE_DRAFT_TOKENS:-}"
 # Nano opt-in --no-stream-overlap (0|1; serializes branches to A/B reclaiming conditional sm_count//4 overlap SMs on TP1).
@@ -370,12 +389,15 @@ _resolve_cpu_affinity() {
       _detect_spark_pcores
       ;;
     *)
-      if ! python3 - "$SPARK_CPU_AFFINITY" "${CPU_ONLINE_FILE:-/sys/devices/system/cpu/online}" <<'PY'
-import os, re, sys
+      local norm_cpus=""
+      norm_cpus="$(python3 - "$SPARK_CPU_AFFINITY" "${CPU_ONLINE_FILE:-/sys/devices/system/cpu/online}" <<'PY'
+import os, re, sys, unicodedata
 
 spec, online_path = sys.argv[1], sys.argv[2]
 
-def parse_ranges(text):
+def parse_ranges(text, allow_controls=False):
+    if not allow_controls and any(unicodedata.category(c) == "Cc" for c in text):
+        return None
     ranges = []
     for part in text.strip().split(","):
         part = part.strip()
@@ -396,16 +418,16 @@ def parse_ranges(text):
             ranges.append((v, v))
     return ranges if ranges else None
 
-req_ranges = parse_ranges(spec)
+req_ranges = parse_ranges(spec, allow_controls=False)
 if not req_ranges:
-    sys.stderr.write(f"ERROR: Invalid SPARK_CPU_AFFINITY='{spec}' (expected auto, off, or ascending CPU list like '5-9,15-19').\n")
+    sys.stderr.write(f"ERROR: Invalid SPARK_CPU_AFFINITY={spec!r} (expected auto, off, or ascending CPU list like '5-9,15-19').\n")
     sys.exit(1)
 
 avail_ranges = None
 if os.path.isfile(online_path):
     try:
         with open(online_path, "r", encoding="utf-8") as f:
-            avail_ranges = parse_ranges(f.read())
+            avail_ranges = parse_ranges(f.read(), allow_controls=True)
     except OSError:
         avail_ranges = None
 if avail_ranges is None:
@@ -416,7 +438,7 @@ if avail_ranges is None:
 max_allowed = max((b for _, b in avail_ranges), default=65535) if avail_ranges else 65535
 for a, b in req_ranges:
     if b > max_allowed:
-        sys.stderr.write(f"ERROR: SPARK_CPU_AFFINITY='{spec}' references offline/nonexistent CPU(s) above max online CPU {max_allowed}.\n")
+        sys.stderr.write(f"ERROR: SPARK_CPU_AFFINITY={spec!r} references offline/nonexistent CPU(s) above max online CPU {max_allowed}.\n")
         sys.exit(1)
 
 avail = set()
@@ -429,13 +451,13 @@ if avail_ranges is not None:
         req.update(range(a, b + 1))
     missing = sorted(req - avail)
     if missing:
-        sys.stderr.write(f"ERROR: SPARK_CPU_AFFINITY='{spec}' references offline/nonexistent CPU(s): {missing}.\n")
+        sys.stderr.write(f"ERROR: SPARK_CPU_AFFINITY={spec!r} references offline/nonexistent CPU(s): {missing}.\n")
         sys.exit(1)
+
+print(",".join(f"{a}-{b}" if a != b else str(a) for a, b in req_ranges))
 PY
-      then
-        return 1
-      fi
-      printf '%s' "$SPARK_CPU_AFFINITY"
+)" || return 1
+      printf '%s' "$norm_cpus"
       ;;
   esac
 }
@@ -637,15 +659,230 @@ _validate_prefix_cache_memory() {
   return 0
 }
 
+# Validate optional NVMe disk prefix cache directory (must be non-empty, no newlines/control chars).
+# Populates FLARE_PREFIX_CACHE_DISK_ABS (canonical absolute path) when set.
+FLARE_PREFIX_CACHE_DISK_ABS=""
+_validate_prefix_cache_disk() {
+  local val="${1:-}"
+  FLARE_PREFIX_CACHE_DISK_ABS=""
+  [[ -n "$val" ]] || return 0
+  python3 - "$val" <<'PY' || return 1
+import sys, unicodedata
+raw = sys.argv[1]
+if not raw.strip() or "\n" in raw or "\r" in raw or any(unicodedata.category(c) == "Cc" for c in raw):
+    sys.stderr.write(f"ERROR: Invalid FLARE_PREFIX_CACHE_DISK={raw!r} (expected non-empty directory path without control characters).\n")
+    sys.exit(1)
+PY
+  FLARE_PREFIX_CACHE_DISK_ABS="$(_abs_path "$val")"
+  if [[ -e "$FLARE_PREFIX_CACHE_DISK_ABS" && ! -d "$FLARE_PREFIX_CACHE_DISK_ABS" ]]; then
+    echo "ERROR: FLARE_PREFIX_CACHE_DISK='${FLARE_PREFIX_CACHE_DISK_ABS}' exists and is not a directory." >&2
+    return 1
+  fi
+  # Warn if target filesystem is tmpfs (HyperFlare disk store uses O_DIRECT + io_uring, which requires a real filesystem like NVMe).
+  if command -v stat >/dev/null 2>&1; then
+    local probe="$FLARE_PREFIX_CACHE_DISK_ABS"
+    while [[ -n "$probe" && "$probe" != "/" && ! -e "$probe" ]]; do
+      probe="$(dirname "$probe")"
+    done
+    local fstype=""
+    fstype="$(stat -f -c '%T' "$probe" 2>/dev/null || true)"
+    if [[ "$fstype" == "tmpfs" || "$fstype" == "ramfs" ]]; then
+      echo "[WARN] FLARE_PREFIX_CACHE_DISK='${FLARE_PREFIX_CACHE_DISK_ABS}' resolves to ${fstype}; HyperFlare's O_DIRECT disk tier requires a real filesystem (e.g. NVMe ext4/xfs), not RAM-backed ${fstype}." >&2
+    fi
+  fi
+  return 0
+}
+
+# Validate optional FLARE_PREFIX_CACHE_DISK_LIMIT using exact upstream parse_size semantics.
+# Sets FLARE_PREFIX_CACHE_DISK_LIMIT_BYTES (empty when unset, else integer bytes).
+FLARE_PREFIX_CACHE_DISK_LIMIT_BYTES=""
+_validate_prefix_cache_disk_limit() {
+  local val="${1:-}"
+  FLARE_PREFIX_CACHE_DISK_LIMIT_BYTES=""
+  [[ -n "$val" ]] || return 0
+  FLARE_PREFIX_CACHE_DISK_LIMIT_BYTES="$(_parse_flare_size_bytes "$val" "FLARE_PREFIX_CACHE_DISK_LIMIT")" || return 1
+  return 0
+}
+
+# Exact port of upstream selene/src/offload.rs parse_drain_on_shutdown (on, off, 0, or positive finite duration < 2^63 s).
+# Sets FLARE_PREFIX_DRAIN_SECONDS: "" (unset), "0" (off/0), "-1" (on/unbounded), or positive ceil integer seconds.
+FLARE_PREFIX_DRAIN_SECONDS=""
+_validate_drain_on_shutdown() {
+  local val="${1:-}"
+  FLARE_PREFIX_DRAIN_SECONDS=""
+  [[ -n "$val" ]] || return 0
+  FLARE_PREFIX_DRAIN_SECONDS="$(python3 - "$val" <<'PY'
+import math, re, sys, unicodedata
+raw = sys.argv[1]
+err = f"ERROR: Invalid FLARE_PREFIX_CACHE_DRAIN_ON_SHUTDOWN={raw!r} (expected on, off, 0, or a positive duration such as 30s, 90s, 2m, 500ms).\n"
+if any(unicodedata.category(c) == "Cc" and c != "\t" for c in raw):
+    sys.stderr.write(err)
+    sys.exit(1)
+text = raw.strip(" \t")
+if text == "on":
+    print("-1")
+    sys.exit(0)
+if text in ("off", "0"):
+    print("0")
+    sys.exit(0)
+scale = 1.0
+num = text
+for suf, mult in (("ms", 0.001), ("s", 1.0), ("m", 60.0), ("h", 3600.0)):
+    if text.endswith(suf):
+        num = text[:-len(suf)]
+        scale = mult
+        break
+if not re.fullmatch(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?", num, re.ASCII):
+    sys.stderr.write(err)
+    sys.exit(1)
+try:
+    secs = float(num) * scale
+except ValueError:
+    sys.stderr.write(err)
+    sys.exit(1)
+if not (math.isfinite(secs) and secs >= 5e-10 and secs < float(1 << 63)):
+    sys.stderr.write(err)
+    sys.exit(1)
+print(max(1, int(math.ceil(secs))))
+PY
+)" || return 1
+  return 0
+}
+
+# Exact port of upstream selene/src/offload.rs parse_max_age (off or positive finite duration < 2^63 s).
+_validate_max_age() {
+  local val="${1:-}"
+  [[ -n "$val" ]] || return 0
+  python3 - "$val" <<'PY'
+import math, re, sys, unicodedata
+raw = sys.argv[1]
+err = f"ERROR: Invalid FLARE_PREFIX_CACHE_MAX_AGE={raw!r} (expected off or a positive duration such as 2h, 30m, 3600s).\n"
+if any(unicodedata.category(c) == "Cc" and c != "\t" for c in raw):
+    sys.stderr.write(err)
+    sys.exit(1)
+text = raw.strip(" \t")
+if text == "off":
+    sys.exit(0)
+if text in ("on", "0"):
+    sys.stderr.write(err)
+    sys.exit(1)
+scale = 1.0
+num = text
+for suf, mult in (("ms", 0.001), ("s", 1.0), ("m", 60.0), ("h", 3600.0)):
+    if text.endswith(suf):
+        num = text[:-len(suf)]
+        scale = mult
+        break
+if not re.fullmatch(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?", num, re.ASCII):
+    sys.stderr.write(err)
+    sys.exit(1)
+try:
+    secs = float(num) * scale
+except ValueError:
+    sys.stderr.write(err)
+    sys.exit(1)
+if not (math.isfinite(secs) and secs >= 5e-10 and secs < float(1 << 63)):
+    sys.stderr.write(err)
+    sys.exit(1)
+PY
+}
+
+# Exact port of upstream helios/src/runtime_core/limits.rs KvCacheLimit::from_str.
+_validate_kv_cache_limit() {
+  local val="${1:-}"
+  [[ -n "$val" ]] || return 0
+  python3 - "$val" <<'PY'
+import sys, unicodedata
+raw = sys.argv[1]
+err = f"ERROR: Invalid FLARE_KV_CACHE_LIMIT={raw!r} (expected auto, memory, context, concurrency, or a positive 64-bit token count like 262144).\n"
+if any(unicodedata.category(c) == "Cc" and c != "\t" for c in raw):
+    sys.stderr.write(err)
+    sys.exit(1)
+t = raw.strip(" \t")
+if not t or not t.isascii():
+    sys.stderr.write(err)
+    sys.exit(1)
+if t.lower() in ("auto", "memory", "context", "concurrency"):
+    sys.exit(0)
+if t.isdigit():
+    n = int(t)
+    if 1 <= n <= (1 << 64) - 1:
+        sys.exit(0)
+sys.stderr.write(err)
+sys.exit(1)
+PY
+}
+
+# Exact port of upstream helios/src/execution/sleep.rs parse_sleep_on_idle (off or whole-second duration >= 1s < 2^63).
+# Sets FLARE_SLEEP_ON_IDLE_ACTIVE (0 or 1).
+FLARE_SLEEP_ON_IDLE_ACTIVE=0
+_validate_sleep_on_idle() {
+  local val="${1:-}"
+  FLARE_SLEEP_ON_IDLE_ACTIVE=0
+  [[ -n "$val" ]] || return 0
+  FLARE_SLEEP_ON_IDLE_ACTIVE="$(python3 - "$val" <<'PY'
+import math, re, sys, unicodedata
+raw = sys.argv[1]
+err = f"ERROR: Invalid FLARE_SLEEP_ON_IDLE={raw!r} (expected off or a positive whole-second duration >= 1s such as 5m, 300s, 1h).\n"
+if any(unicodedata.category(c) == "Cc" and c != "\t" for c in raw):
+    sys.stderr.write(err)
+    sys.exit(1)
+text = raw.strip(" \t")
+err = f"ERROR: Invalid FLARE_SLEEP_ON_IDLE={raw!r} (expected off or a positive whole-second duration >= 1s such as 5m, 300s, 1h).\n"
+if text == "off":
+    print("0")
+    sys.exit(0)
+scale = 1.0
+num = text
+for suf, mult in (("s", 1.0), ("m", 60.0), ("h", 3600.0)):
+    if text.endswith(suf):
+        num = text[:-len(suf)]
+        scale = mult
+        break
+if not re.fullmatch(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?", num, re.ASCII):
+    sys.stderr.write(err)
+    sys.exit(1)
+try:
+    secs = float(num) * scale
+except ValueError:
+    sys.stderr.write(err)
+    sys.exit(1)
+if not (math.isfinite(secs) and secs >= 1.0 and secs < float(1 << 63) and secs == math.trunc(secs)):
+    sys.stderr.write(err)
+    sys.exit(1)
+print("1")
+PY
+)" || return 1
+  return 0
+}
+
+# Validate FLARE_WAKE_ON_REQUEST (empty | 1/on/true | 0/off/false) -> prints normalized "", "1", or "0".
+_validate_wake_on_request() {
+  local val="${1:-}"
+  [[ -n "$val" ]] || return 0
+  _norm_b12x_bool "$val" "FLARE_WAKE_ON_REQUEST"
+}
+
+# Warn on GB10 UMA when uncompressed RAM prefix cache is enabled (memory.rs:901-945,4215-4265 subtracts it from on-GPU KV).
+_warn_if_gb10_uncompressed_prefix_ram() {
+  if [[ "$FLARE_PREFIX_CACHE_MEMORY_BYTES" != "0" && "$FLARE_LOSSLESS_KV_COMPRESSION" == "off" ]] && _is_gb10_host; then
+    echo "[WARN] On GB10 unified memory, FLARE_PREFIX_CACHE_MEMORY=${FLARE_PREFIX_CACHE_MEMORY} with FLARE_LOSSLESS_KV_COMPRESSION=off subtracts from on-GPU KV capacity to store an uncompressed copy in the same DRAM (helios/src/runtime_core/memory.rs:4215)." >&2
+    echo "       For net-positive prefix caching on GB10, pair with FLARE_LOSSLESS_KV_COMPRESSION=cpu (2-3x lossless ZKV1 on CPU, 0 GPU SMs) or use FLARE_PREFIX_CACHE_DISK=<nvme-dir>." >&2
+  fi
+}
+
 # Exact port of upstream selene/src/offload.rs parse_size (ASCII digits only, checked u64::MAX + sub-byte rejection).
 # Prints parsed byte count on stdout; exits non-zero on invalid syntax, sub-byte nonzero, or u64 overflow.
 _parse_flare_size_bytes() {
   local val="$1" var_name="${2:-size}"
   python3 - "$val" "$var_name" <<'PY'
-import sys
+import sys, unicodedata
 
 raw, var_name = sys.argv[1], sys.argv[2]
-text = raw.strip()
+if any(unicodedata.category(c) == "Cc" and c != "\t" for c in raw):
+    sys.stderr.write(f"ERROR: Invalid {var_name}={raw!r} (must not contain control characters).\n")
+    sys.exit(1)
+text = raw.strip(" \t")
 end = 0
 while end < len(text) and (text[end] in "0123456789."):
     end += 1
@@ -706,14 +943,17 @@ _validate_memory_limit() {
   local val="${1:-}"
   [[ -n "$val" ]] || return 0
   python3 - "$val" <<'PY'
-import math, sys
+import math, sys, unicodedata
 
 raw = sys.argv[1]
-text = raw.strip()
 msg = (
     f"ERROR: Invalid FLARE_MEMORY_LIMIT='{raw}' "
     "(expected empty, greedy, a positive size with unit like 110G/30GiB, a reserve like -10G, or a fraction in (0, 1] like 0.8).\n"
 )
+if any(unicodedata.category(c) == "Cc" and c != "\t" for c in raw):
+    sys.stderr.write(msg)
+    sys.exit(1)
+text = raw.strip(" \t")
 if not text:
     sys.stderr.write(msg)
     sys.exit(1)
@@ -806,8 +1046,11 @@ _validate_kv_cache_extend() {
       ;;
     *)
       python3 - "$val" <<'PY'
-import re, sys
-raw = sys.argv[1].strip()
+import re, sys, unicodedata
+if any(unicodedata.category(c) == "Cc" and c != "\t" for c in sys.argv[1]):
+    sys.stderr.write(f"ERROR: Invalid FLARE_KV_CACHE_EXTEND={sys.argv[1]!r} (must not contain control characters).\n")
+    sys.exit(1)
+raw = sys.argv[1].strip(" \t")
 m = re.fullmatch(r'([1-9][0-9]*)([kKmM]?)', raw, re.ASCII)
 if not m:
     sys.stderr.write(
@@ -840,14 +1083,16 @@ _parse_and_validate_extra_flare_args() {
   [[ -n "$raw" ]] || return 0
 
   local parsed_json
-  parsed_json="$(python3 - "$raw" "$kv_codec" <<'PY'
-import codecs, ipaddress, json, math, re, shlex, sys, unicodedata, urllib.parse
+  parsed_json="$(FLARE_PREFIX_CACHE_DISK="${FLARE_PREFIX_CACHE_DISK:-}" FLARE_PREFIX_CACHE_DISK_LIMIT="${FLARE_PREFIX_CACHE_DISK_LIMIT:-}" python3 - "$raw" "$kv_codec" <<'PY'
+import codecs, ipaddress, json, math, os, re, shlex, sys, unicodedata, urllib.parse
 try:
     import idna as _idna
 except ImportError:
     _idna = None
 
 raw, kv_codec = sys.argv[1], sys.argv[2].strip().lower()
+env_prefix_disk = bool(os.environ.get("FLARE_PREFIX_CACHE_DISK", "").strip())
+env_prefix_disk_limit = bool(os.environ.get("FLARE_PREFIX_CACHE_DISK_LIMIT", "").strip())
 try:
     parts = shlex.split(raw)
 except ValueError as exc:
@@ -859,7 +1104,12 @@ managed_with_val = {
     "--mtp-draft-tokens": "FLARE_SERVE_DRAFT_TOKENS / NANO_SERVE_DRAFT_TOKENS / GLIMMER_SERVE_DRAFT_TOKENS",
     "--lossless-kv-compression": "FLARE_LOSSLESS_KV_COMPRESSION",
     "--kv-cache-extend": "FLARE_KV_CACHE_EXTEND",
+    "--kv-cache-limit": "FLARE_KV_CACHE_LIMIT",
     "--prefix-cache-memory": "FLARE_PREFIX_CACHE_MEMORY",
+    "--prefix-cache-drain-on-shutdown": "FLARE_PREFIX_CACHE_DRAIN_ON_SHUTDOWN",
+    "--prefix-cache-max-age": "FLARE_PREFIX_CACHE_MAX_AGE",
+    "--sleep-on-idle": "FLARE_SLEEP_ON_IDLE",
+    "--sleep-on-idle-level": "FLARE_SLEEP_ON_IDLE (level 2 auto-selected on GB10 UMA)",
     "--memory-limit": "FLARE_MEMORY_LIMIT",
     "--scheduler-policy": "FLARE_SCHEDULER_POLICY",
     "--served-model-name": "SERVED_MODEL_NAME / NANO_SERVED_NAME / GLIMMER_SERVED_NAME",
@@ -871,14 +1121,23 @@ managed_with_val = {
     "--dangerously-approve-key": "wrapper local-development publisher approval",
     "--dangerously-accept-publisher": "wrapper local-development publisher approval",
 }
+if env_prefix_disk or env_prefix_disk_limit:
+    managed_with_val["--prefix-cache-disk"] = "FLARE_PREFIX_CACHE_DISK"
+    managed_with_val["--prefix-cache-disk-limit"] = "FLARE_PREFIX_CACHE_DISK_LIMIT"
 managed_bool = {
     "--mtp-adaptive-verification": "FLARE_MTP_ADAPTIVE_VERIFICATION",
     "--no-mtp-adaptive-verification": "FLARE_MTP_ADAPTIVE_VERIFICATION",
+    "--wake-on-request": "FLARE_WAKE_ON_REQUEST",
+    "--no-wake-on-request": "FLARE_WAKE_ON_REQUEST",
+    "--no-advertise": "FLARE_ADVERTISE=0",
     "--offline": "wrapper --offline default",
 }
 
 def parse_size(raw_size, flag_name):
-    text = raw_size.strip()
+    if any(unicodedata.category(c) == "Cc" and c != "\t" for c in raw_size):
+        sys.stderr.write(f"ERROR: Invalid {flag_name} size {raw_size!r} in EXTRA_FLARE_ARGS.\n")
+        sys.exit(1)
+    text = raw_size.strip(" \t")
     end = 0
     while end < len(text) and text[end] in "0123456789.":
         end += 1
@@ -3337,3 +3596,13 @@ LLAMA_SWAP_VERSION="${LLAMA_SWAP_VERSION:-}"
 LLAMA_SWAP_START_PORT="${LLAMA_SWAP_START_PORT:-10001}"
 LLAMA_SWAP_TTL="${LLAMA_SWAP_TTL:-0}"
 LLAMA_SWAP_PRELOAD="${LLAMA_SWAP_PRELOAD:-nano}"
+# Per-model llama-swap concurrency limit override (empty = auto max(10, eff_conc), preventing silent HTTP 429 at C>10).
+LLAMA_SWAP_CONCURRENCY_LIMIT="${LLAMA_SWAP_CONCURRENCY_LIMIT:-}"
+# 0 = disable llama-swap's background `nvidia-smi --loop 5` polling (which polls [N/A] fields on GB10 UMA); 1 = enable.
+LLAMA_SWAP_PERF_MONITOR="${LLAMA_SWAP_PERF_MONITOR:-0}"
+# MB of gzipped request/response capture buffer kept in llama-swap RAM (0 = off; upstream default is 5 MB).
+LLAMA_SWAP_CAPTURE_BUFFER="${LLAMA_SWAP_CAPTURE_BUFFER:-0}"
+# 0 = do not inject synthetic loading-status reasoning SSE chunks (preserves accurate cold-swap TTFT & strict API clients); 1 = enable.
+LLAMA_SWAP_SEND_LOADING_STATE="${LLAMA_SWAP_SEND_LOADING_STATE:-0}"
+# Graceful unload timeout seconds (empty = 30s, or auto-bumped when FLARE_PREFIX_CACHE_DRAIN_ON_SHUTDOWN is configured).
+LLAMA_SWAP_UNLOAD_TIMEOUT="${LLAMA_SWAP_UNLOAD_TIMEOUT:-}"

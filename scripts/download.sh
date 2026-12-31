@@ -5,6 +5,9 @@ set -euo pipefail
 # shellcheck source=common.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
 
+# Enable high-performance parallel Xet transfer by default for multi-shard 80+ GB checkpoints.
+export HF_XET_HIGH_PERFORMANCE="${HF_XET_HIGH_PERFORMANCE:-1}"
+
 _hf_download() {
   if command -v hf >/dev/null 2>&1; then
     hf download "$@"

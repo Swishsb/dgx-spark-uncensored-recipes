@@ -146,6 +146,46 @@ if ! _uint_in_range "$LLAMA_SWAP_TTL" 0 8640000; then
   echo "ERROR: Invalid LLAMA_SWAP_TTL='$LLAMA_SWAP_TTL' (expected canonical non-negative integer seconds)." >&2
   exit 1
 fi
+if [[ -n "$LLAMA_SWAP_CONCURRENCY_LIMIT" ]] && ! _uint_in_range "$LLAMA_SWAP_CONCURRENCY_LIMIT" 1 1024; then
+  echo "ERROR: Invalid LLAMA_SWAP_CONCURRENCY_LIMIT='$LLAMA_SWAP_CONCURRENCY_LIMIT' (expected canonical integer 1..1024)." >&2
+  exit 1
+fi
+case "$LLAMA_SWAP_PERF_MONITOR" in
+  0|1) ;;
+  *)
+    echo "ERROR: Invalid LLAMA_SWAP_PERF_MONITOR='$LLAMA_SWAP_PERF_MONITOR' (expected 0 or 1)." >&2
+    exit 1
+    ;;
+esac
+if ! _uint_in_range "$LLAMA_SWAP_CAPTURE_BUFFER" 0 1024; then
+  echo "ERROR: Invalid LLAMA_SWAP_CAPTURE_BUFFER='$LLAMA_SWAP_CAPTURE_BUFFER' (expected canonical integer 0..1024 MB)." >&2
+  exit 1
+fi
+case "$LLAMA_SWAP_SEND_LOADING_STATE" in
+  0|1) ;;
+  *)
+    echo "ERROR: Invalid LLAMA_SWAP_SEND_LOADING_STATE='$LLAMA_SWAP_SEND_LOADING_STATE' (expected 0 or 1)." >&2
+    exit 1
+    ;;
+esac
+if [[ -n "$LLAMA_SWAP_UNLOAD_TIMEOUT" ]] && ! _uint_in_range "$LLAMA_SWAP_UNLOAD_TIMEOUT" 5 3600; then
+  echo "ERROR: Invalid LLAMA_SWAP_UNLOAD_TIMEOUT='$LLAMA_SWAP_UNLOAD_TIMEOUT' (expected canonical integer 5..3600 seconds)." >&2
+  exit 1
+fi
+case "$FLARE_ADVERTISE" in
+  0|1) ;;
+  *)
+    echo "ERROR: Invalid FLARE_ADVERTISE='$FLARE_ADVERTISE' (expected 0 or 1)." >&2
+    exit 1
+    ;;
+esac
+case "$SPARK_MALLOC_TRIM" in
+  0|1) ;;
+  *)
+    echo "ERROR: Invalid SPARK_MALLOC_TRIM='$SPARK_MALLOC_TRIM' (expected 0 or 1)." >&2
+    exit 1
+    ;;
+esac
 case "$FLARE_MTP_ADAPTIVE_VERIFICATION" in
   auto|1|on|0|off) ;;
   *)
@@ -183,20 +223,57 @@ case "$FLARE_LOSSLESS_KV_COMPRESSION" in
     ;;
 esac
 _validate_kv_cache_extend "$FLARE_KV_CACHE_EXTEND"
+_validate_kv_cache_limit "$FLARE_KV_CACHE_LIMIT"
 _validate_prefix_cache_memory "$FLARE_PREFIX_CACHE_MEMORY"
+_validate_prefix_cache_disk "$FLARE_PREFIX_CACHE_DISK"
+_validate_prefix_cache_disk_limit "$FLARE_PREFIX_CACHE_DISK_LIMIT"
+_validate_drain_on_shutdown "$FLARE_PREFIX_CACHE_DRAIN_ON_SHUTDOWN"
+_validate_max_age "$FLARE_PREFIX_CACHE_MAX_AGE"
+_validate_sleep_on_idle "$FLARE_SLEEP_ON_IDLE"
+WAKE_ON_REQ_NORM="$(_validate_wake_on_request "$FLARE_WAKE_ON_REQUEST")"
 _parse_and_validate_extra_flare_args "${EXTRA_FLARE_ARGS:-}" "$FLARE_LOSSLESS_KV_COMPRESSION"
+
+HAS_DISK_OFFLOAD=0
+if [[ -n "$FLARE_PREFIX_CACHE_DISK_ABS" ]] && [[ -z "$FLARE_PREFIX_CACHE_DISK_LIMIT_BYTES" || "$FLARE_PREFIX_CACHE_DISK_LIMIT_BYTES" != "0" ]]; then
+  HAS_DISK_OFFLOAD=1
+fi
 if [[ "$FLARE_LOSSLESS_KV_COMPRESSION" == "cpu" || "$FLARE_LOSSLESS_KV_COMPRESSION" == "gpu" ]]; then
-  if (( EXTRA_HAS_POSITIVE_OFFLOAD != 1 )) && [[ "$FLARE_PREFIX_CACHE_MEMORY_BYTES" == "0" ]]; then
-    echo "ERROR: FLARE_LOSSLESS_KV_COMPRESSION=${FLARE_LOSSLESS_KV_COMPRESSION} requires a positive prefix-cache offload tier (e.g. FLARE_PREFIX_CACHE_MEMORY=8G, or --prefix-cache-disk with non-zero limit / --prefix-cache-pool in EXTRA_FLARE_ARGS)." >&2
+  if (( EXTRA_HAS_POSITIVE_OFFLOAD != 1 && HAS_DISK_OFFLOAD != 1 )) && [[ "$FLARE_PREFIX_CACHE_MEMORY_BYTES" == "0" ]]; then
+    echo "ERROR: FLARE_LOSSLESS_KV_COMPRESSION=${FLARE_LOSSLESS_KV_COMPRESSION} requires a positive prefix-cache offload tier (e.g. FLARE_PREFIX_CACHE_MEMORY=8G, FLARE_PREFIX_CACHE_DISK=<nvme-dir>, or --prefix-cache-disk/--prefix-cache-pool in EXTRA_FLARE_ARGS)." >&2
     exit 1
+  fi
+fi
+_warn_if_gb10_uncompressed_prefix_ram
+
+# Compute graceful unloadTimeout so NVMe prefix-cache drain on swap isn't killed early.
+EFFECTIVE_UNLOAD_TIMEOUT="${LLAMA_SWAP_UNLOAD_TIMEOUT:-30}"
+if [[ -z "$LLAMA_SWAP_UNLOAD_TIMEOUT" && -n "$FLARE_PREFIX_DRAIN_SECONDS" ]]; then
+  if [[ "$FLARE_PREFIX_DRAIN_SECONDS" == "-1" ]]; then
+    EFFECTIVE_UNLOAD_TIMEOUT=120
+  elif (( FLARE_PREFIX_DRAIN_SECONDS > 0 )); then
+    _auto_unload=$(( FLARE_PREFIX_DRAIN_SECONDS + 15 ))
+    if (( _auto_unload > 3600 )); then _auto_unload=3600; fi
+    if (( _auto_unload > EFFECTIVE_UNLOAD_TIMEOUT )); then
+      EFFECTIVE_UNLOAD_TIMEOUT="$_auto_unload"
+    fi
+    unset _auto_unload
   fi
 fi
 
 # Probe supported flare run flags once before generating llama-swap.yaml (and before stopping live services).
 FLARE_PASS_KV_CODEC=""
 FLARE_PASS_KV_EXTEND=""
+FLARE_PASS_KV_LIMIT=""
 FLARE_PASS_PREFIX_MEM=""
-if [[ -n "$FLARE_LOSSLESS_KV_COMPRESSION" || -n "$FLARE_KV_CACHE_EXTEND" || -n "$FLARE_PREFIX_CACHE_MEMORY" ]]; then
+FLARE_PASS_PREFIX_DISK=""
+FLARE_PASS_PREFIX_DISK_LIMIT=""
+FLARE_PASS_PREFIX_DRAIN=""
+FLARE_PASS_PREFIX_MAX_AGE=""
+FLARE_PASS_SLEEP_IDLE=""
+FLARE_PASS_SLEEP_LEVEL=""
+FLARE_PASS_WAKE_REQ=""
+FLARE_PASS_NO_ADVERTISE=0
+if [[ -n "$FLARE_LOSSLESS_KV_COMPRESSION" || -n "$FLARE_KV_CACHE_EXTEND" || -n "$FLARE_KV_CACHE_LIMIT" || -n "$FLARE_PREFIX_CACHE_MEMORY" || -n "$FLARE_PREFIX_CACHE_DISK_ABS" || -n "$FLARE_PREFIX_CACHE_DISK_LIMIT" || -n "$FLARE_PREFIX_CACHE_DRAIN_ON_SHUTDOWN" || -n "$FLARE_PREFIX_CACHE_MAX_AGE" || -n "$FLARE_SLEEP_ON_IDLE" || -n "$WAKE_ON_REQ_NORM" || "$FLARE_ADVERTISE" == "0" ]]; then
   FLARE_RUN_HELP="$("$FLARE_BIN" run --help 2>&1 || true)"
   if [[ -n "$FLARE_LOSSLESS_KV_COMPRESSION" ]]; then
     if grep -Fq -- "--lossless-kv-compression" <<< "$FLARE_RUN_HELP"; then
@@ -214,6 +291,14 @@ if [[ -n "$FLARE_LOSSLESS_KV_COMPRESSION" || -n "$FLARE_KV_CACHE_EXTEND" || -n "
       exit 1
     fi
   fi
+  if [[ -n "$FLARE_KV_CACHE_LIMIT" ]]; then
+    if grep -Fq -- "--kv-cache-limit" <<< "$FLARE_RUN_HELP"; then
+      FLARE_PASS_KV_LIMIT="$FLARE_KV_CACHE_LIMIT"
+    else
+      echo "ERROR: FLARE_KV_CACHE_LIMIT='$FLARE_KV_CACHE_LIMIT' requested --kv-cache-limit, but installed flare does not support it." >&2
+      exit 1
+    fi
+  fi
   if [[ -n "$FLARE_PREFIX_CACHE_MEMORY" ]]; then
     if grep -Fq -- "--prefix-cache-memory" <<< "$FLARE_RUN_HELP"; then
       FLARE_PASS_PREFIX_MEM="$FLARE_PREFIX_CACHE_MEMORY"
@@ -221,6 +306,65 @@ if [[ -n "$FLARE_LOSSLESS_KV_COMPRESSION" || -n "$FLARE_KV_CACHE_EXTEND" || -n "
       echo "ERROR: FLARE_PREFIX_CACHE_MEMORY='$FLARE_PREFIX_CACHE_MEMORY' requested --prefix-cache-memory, but installed flare does not support it." >&2
       exit 1
     fi
+  fi
+  if [[ -n "$FLARE_PREFIX_CACHE_DISK_ABS" ]]; then
+    if grep -Eq -- '(^|[[:space:]])--prefix-cache-disk([[:space:]=]|$)' <<< "$FLARE_RUN_HELP"; then
+      FLARE_PASS_PREFIX_DISK="$FLARE_PREFIX_CACHE_DISK_ABS"
+    else
+      echo "ERROR: FLARE_PREFIX_CACHE_DISK='$FLARE_PREFIX_CACHE_DISK' requested --prefix-cache-disk, but installed flare does not support it." >&2
+      exit 1
+    fi
+  fi
+  if [[ -n "$FLARE_PREFIX_CACHE_DISK_LIMIT" ]]; then
+    if grep -Eq -- '(^|[[:space:]])--prefix-cache-disk-limit([[:space:]=]|$)' <<< "$FLARE_RUN_HELP"; then
+      FLARE_PASS_PREFIX_DISK_LIMIT="$FLARE_PREFIX_CACHE_DISK_LIMIT"
+    else
+      echo "ERROR: FLARE_PREFIX_CACHE_DISK_LIMIT='$FLARE_PREFIX_CACHE_DISK_LIMIT' requested --prefix-cache-disk-limit, but installed flare does not support it." >&2
+      exit 1
+    fi
+  fi
+  if [[ -n "$FLARE_PREFIX_CACHE_DRAIN_ON_SHUTDOWN" ]]; then
+    if grep -Eq -- '(^|[[:space:]])--prefix-cache-drain-on-shutdown([[:space:]=[]|$)' <<< "$FLARE_RUN_HELP"; then
+      FLARE_PASS_PREFIX_DRAIN="$FLARE_PREFIX_CACHE_DRAIN_ON_SHUTDOWN"
+    else
+      echo "ERROR: FLARE_PREFIX_CACHE_DRAIN_ON_SHUTDOWN='$FLARE_PREFIX_CACHE_DRAIN_ON_SHUTDOWN' requested --prefix-cache-drain-on-shutdown, but installed flare does not support it." >&2
+      exit 1
+    fi
+  fi
+  if [[ -n "$FLARE_PREFIX_CACHE_MAX_AGE" ]]; then
+    if grep -Eq -- '(^|[[:space:]])--prefix-cache-max-age([[:space:]=]|$)' <<< "$FLARE_RUN_HELP"; then
+      FLARE_PASS_PREFIX_MAX_AGE="$FLARE_PREFIX_CACHE_MAX_AGE"
+    else
+      echo "ERROR: FLARE_PREFIX_CACHE_MAX_AGE='$FLARE_PREFIX_CACHE_MAX_AGE' requested --prefix-cache-max-age, but installed flare does not support it." >&2
+      exit 1
+    fi
+  fi
+  if [[ -n "$FLARE_SLEEP_ON_IDLE" ]]; then
+    if grep -Eq -- '(^|[[:space:]])--sleep-on-idle([[:space:]=]|$)' <<< "$FLARE_RUN_HELP"; then
+      FLARE_PASS_SLEEP_IDLE="$FLARE_SLEEP_ON_IDLE"
+      if [[ "$FLARE_SLEEP_ON_IDLE_ACTIVE" == "1" ]] && _is_gb10_host && grep -Eq -- '(^|[[:space:]])--sleep-on-idle-level([[:space:]=]|$)' <<< "$FLARE_RUN_HELP"; then
+        FLARE_PASS_SLEEP_LEVEL="2"
+      fi
+    else
+      echo "ERROR: FLARE_SLEEP_ON_IDLE='$FLARE_SLEEP_ON_IDLE' requested --sleep-on-idle, but installed flare does not support it." >&2
+      exit 1
+    fi
+  fi
+  if [[ -n "$WAKE_ON_REQ_NORM" ]]; then
+    local_wake_flag="--wake-on-request"
+    if [[ "$WAKE_ON_REQ_NORM" == "0" ]]; then
+      local_wake_flag="--no-wake-on-request"
+    fi
+    if grep -Eq -- "(^|[[:space:]])${local_wake_flag}([[:space:]]|$)" <<< "$FLARE_RUN_HELP"; then
+      FLARE_PASS_WAKE_REQ="$local_wake_flag"
+    else
+      echo "ERROR: FLARE_WAKE_ON_REQUEST='$FLARE_WAKE_ON_REQUEST' requested ${local_wake_flag}, but installed flare does not support it." >&2
+      exit 1
+    fi
+    unset local_wake_flag
+  fi
+  if [[ "$FLARE_ADVERTISE" == "0" ]] && grep -Eq -- '(^|[[:space:]])--no-advertise([[:space:]]|$)' <<< "$FLARE_RUN_HELP"; then
+    FLARE_PASS_NO_ADVERTISE=1
   fi
 fi
 
@@ -279,7 +423,16 @@ FLARE_SERVE_MAX_CONCURRENCY="$FLARE_SERVE_MAX_CONCURRENCY" \
 FLARE_MTP_ADAPTIVE_VERIFICATION="$FLARE_MTP_ADAPTIVE_VERIFICATION" \
 FLARE_PASS_KV_CODEC="$FLARE_PASS_KV_CODEC" \
 FLARE_PASS_KV_EXTEND="$FLARE_PASS_KV_EXTEND" \
+FLARE_PASS_KV_LIMIT="$FLARE_PASS_KV_LIMIT" \
 FLARE_PASS_PREFIX_MEM="$FLARE_PASS_PREFIX_MEM" \
+FLARE_PASS_PREFIX_DISK="$FLARE_PASS_PREFIX_DISK" \
+FLARE_PASS_PREFIX_DISK_LIMIT="$FLARE_PASS_PREFIX_DISK_LIMIT" \
+FLARE_PASS_PREFIX_DRAIN="$FLARE_PASS_PREFIX_DRAIN" \
+FLARE_PASS_PREFIX_MAX_AGE="$FLARE_PASS_PREFIX_MAX_AGE" \
+FLARE_PASS_SLEEP_IDLE="$FLARE_PASS_SLEEP_IDLE" \
+FLARE_PASS_SLEEP_LEVEL="$FLARE_PASS_SLEEP_LEVEL" \
+FLARE_PASS_WAKE_REQ="$FLARE_PASS_WAKE_REQ" \
+FLARE_PASS_NO_ADVERTISE="$FLARE_PASS_NO_ADVERTISE" \
 FLARE_LANGUAGE_MODEL_ONLY="$FLARE_LANGUAGE_MODEL_ONLY" \
 NANO_DEV_FP="$NANO_DEV_FP" \
 NANO_DEV_NS="$NANO_DEV_NS" \
@@ -288,6 +441,11 @@ GLIMMER_DEV_NS="$GLIMMER_DEV_NS" \
 EXTRA_FLARE_ARGS="${EXTRA_FLARE_ARGS:-}" \
 LLAMA_SWAP_START_PORT="$LLAMA_SWAP_START_PORT" \
 LLAMA_SWAP_TTL="$LLAMA_SWAP_TTL" \
+LLAMA_SWAP_CONCURRENCY_LIMIT="$LLAMA_SWAP_CONCURRENCY_LIMIT" \
+LLAMA_SWAP_PERF_MONITOR="$LLAMA_SWAP_PERF_MONITOR" \
+LLAMA_SWAP_CAPTURE_BUFFER="$LLAMA_SWAP_CAPTURE_BUFFER" \
+LLAMA_SWAP_SEND_LOADING_STATE="$LLAMA_SWAP_SEND_LOADING_STATE" \
+EFFECTIVE_UNLOAD_TIMEOUT="$EFFECTIVE_UNLOAD_TIMEOUT" \
 HAS_API_KEY="$([[ -n "$API_KEY" ]] && echo 1 || echo 0)" \
 PRELOAD_ID="$PRELOAD_ID" \
 NANO_KEY="$NANO_KEY" \
@@ -296,12 +454,14 @@ NANO_MANIFEST="$NANO_MANIFEST" \
 NANO_SERVED_NAME="$NANO_SERVED_NAME" \
 NANO_K="$NANO_K" \
 NANO_EFF_CONC="$NANO_EFF_CONC" \
+NANO_REC_CONC="$NANO_REC_CONC" \
 GLIMMER_KEY="$GLIMMER_KEY" \
 GLIMMER_CORE="$GLIMMER_CORE" \
 GLIMMER_MANIFEST="$GLIMMER_MANIFEST" \
 GLIMMER_SERVED_NAME="$GLIMMER_SERVED_NAME" \
 GLIMMER_K="$GLIMMER_K" \
 GLIMMER_EFF_CONC="$GLIMMER_EFF_CONC" \
+GLIMMER_REC_CONC="$GLIMMER_REC_CONC" \
 python3 - "$LLAMA_SWAP_TMP" <<'PYEOF'
 import json, os, shlex, sys
 
@@ -312,11 +472,25 @@ mem_limit = os.environ.get("FLARE_MEMORY_LIMIT", "")
 adaptive_mode = os.environ.get("FLARE_MTP_ADAPTIVE_VERIFICATION", "auto")
 kv_codec = os.environ.get("FLARE_PASS_KV_CODEC", "")
 kv_extend = os.environ.get("FLARE_PASS_KV_EXTEND", "")
+kv_limit = os.environ.get("FLARE_PASS_KV_LIMIT", "")
 prefix_mem = os.environ.get("FLARE_PASS_PREFIX_MEM", "")
+prefix_disk = os.environ.get("FLARE_PASS_PREFIX_DISK", "")
+prefix_disk_limit = os.environ.get("FLARE_PASS_PREFIX_DISK_LIMIT", "")
+prefix_drain = os.environ.get("FLARE_PASS_PREFIX_DRAIN", "")
+prefix_max_age = os.environ.get("FLARE_PASS_PREFIX_MAX_AGE", "")
+sleep_idle = os.environ.get("FLARE_PASS_SLEEP_IDLE", "")
+sleep_level = os.environ.get("FLARE_PASS_SLEEP_LEVEL", "")
+wake_req = os.environ.get("FLARE_PASS_WAKE_REQ", "")
+no_advertise = os.environ.get("FLARE_PASS_NO_ADVERTISE") == "1"
 text_only = os.environ.get("FLARE_LANGUAGE_MODEL_ONLY", "0") == "1"
 extra_args = shlex.split(os.environ.get("EXTRA_FLARE_ARGS", "")) if os.environ.get("EXTRA_FLARE_ARGS") else []
 start_port = int(os.environ["LLAMA_SWAP_START_PORT"])
 global_ttl = int(os.environ["LLAMA_SWAP_TTL"])
+explicit_conc_limit = os.environ.get("LLAMA_SWAP_CONCURRENCY_LIMIT", "")
+perf_monitor = os.environ.get("LLAMA_SWAP_PERF_MONITOR", "0") == "1"
+capture_buffer = int(os.environ.get("LLAMA_SWAP_CAPTURE_BUFFER", "0"))
+send_loading = os.environ.get("LLAMA_SWAP_SEND_LOADING_STATE", "0") == "1"
+unload_timeout = int(os.environ.get("EFFECTIVE_UNLOAD_TIMEOUT", "30"))
 has_api_key = os.environ.get("HAS_API_KEY") == "1"
 preload_id = os.environ.get("PRELOAD_ID", "")
 
@@ -330,6 +504,14 @@ def load_manifest(path):
         except Exception:
             pass
     return {}
+
+def resolve_concurrency_limit(eff_conc, rec_conc):
+    if explicit_conc_limit:
+        return int(explicit_conc_limit)
+    for cand in (eff_conc, rec_conc):
+        if cand and cand.isdigit() and int(cand) > 0:
+            return max(10, int(cand))
+    return 10
 
 def build_cmd(core_path, served_name, drafts, eff_conc, dev_fp, dev_ns):
     parts = [
@@ -352,8 +534,26 @@ def build_cmd(core_path, served_name, drafts, eff_conc, dev_fp, dev_ns):
         parts.extend(["--lossless-kv-compression", kv_codec])
     if kv_extend:
         parts.extend(["--kv-cache-extend", kv_extend])
+    if kv_limit:
+        parts.extend(["--kv-cache-limit", kv_limit])
     if prefix_mem:
         parts.extend(["--prefix-cache-memory", prefix_mem])
+    if prefix_disk:
+        parts.extend(["--prefix-cache-disk", prefix_disk])
+    if prefix_disk_limit:
+        parts.extend(["--prefix-cache-disk-limit", prefix_disk_limit])
+    if prefix_drain:
+        parts.append(f"--prefix-cache-drain-on-shutdown={prefix_drain}")
+    if prefix_max_age:
+        parts.extend(["--prefix-cache-max-age", prefix_max_age])
+    if sleep_idle:
+        parts.extend(["--sleep-on-idle", sleep_idle])
+    if sleep_level:
+        parts.extend(["--sleep-on-idle-level", sleep_level])
+    if wake_req:
+        parts.append(wake_req)
+    if no_advertise:
+        parts.append("--no-advertise")
     if dev_fp:
         parts.extend(["--dangerously-approve-key", dev_fp, "--dangerously-accept-publisher", dev_ns or "local-development"])
     if mem_limit:
@@ -427,6 +627,7 @@ if os.environ.get("NANO_CORE"):
             os.environ["NANO_CORE"], os.environ["NANO_SERVED_NAME"], os.environ["NANO_K"],
             os.environ.get("NANO_EFF_CONC", ""), os.environ.get("NANO_DEV_FP", ""), os.environ.get("NANO_DEV_NS", "local-development"),
         ),
+        resolve_concurrency_limit(os.environ.get("NANO_EFF_CONC", ""), os.environ.get("NANO_REC_CONC", "")),
     ))
 if os.environ.get("GLIMMER_CORE"):
     gm = load_manifest(os.environ.get("GLIMMER_MANIFEST", ""))
@@ -438,17 +639,24 @@ if os.environ.get("GLIMMER_CORE"):
             os.environ["GLIMMER_CORE"], os.environ["GLIMMER_SERVED_NAME"], os.environ["GLIMMER_K"],
             os.environ.get("GLIMMER_EFF_CONC", ""), os.environ.get("GLIMMER_DEV_FP", ""), os.environ.get("GLIMMER_DEV_NS", "local-development"),
         ),
+        resolve_concurrency_limit(os.environ.get("GLIMMER_EFF_CONC", ""), os.environ.get("GLIMMER_REC_CONC", "")),
     ))
 
 lines = [
     "# Auto-generated by scripts/llama-swap-start.sh (local paths only; never commit).",
     "healthCheckTimeout: 180",
-    "unloadTimeout: 30",
+    f"unloadTimeout: {unload_timeout}",
     f"startPort: {start_port}",
     f"globalTTL: {global_ttl}",
-    "sendLoadingState: true",
+    f"captureBuffer: {capture_buffer}",
+    f"sendLoadingState: {'true' if send_loading else 'false'}",
     "logLevel: info",
 ]
+if not perf_monitor:
+    lines.extend([
+        "performance:",
+        "  disabled: true",
+    ])
 if has_api_key:
     lines.extend([
         "apiKeys:",
@@ -456,13 +664,16 @@ if has_api_key:
     ])
 lines.append("")
 lines.append("models:")
-for mid, name, desc, cmd in models:
+for mid, name, desc, cmd, conc_limit in models:
     lines.append(f"  {json.dumps(mid)}:")
     lines.append(f"    name: {json.dumps(name)}")
     lines.append(f"    description: {json.dumps(desc)}")
     lines.append(f"    cmd: {json.dumps(cmd)}")
     lines.append("    proxy: http://127.0.0.1:${PORT}")
-    lines.append("    checkEndpoint: /v1/models")
+    lines.append("    checkEndpoint: /health")
+    lines.append(f"    concurrencyLimit: {conc_limit}")
+    if has_api_key:
+        lines.append("    disablePassthroughAuth: true")
 
 if preload_id:
     lines.extend([
@@ -482,6 +693,14 @@ if [[ -n "$API_KEY" ]]; then
   LLAMA_SWAP_API_KEY="$API_KEY" "$LLAMA_SWAP_BIN" -validate -config "$LLAMA_SWAP_TMP"
 else
   "$LLAMA_SWAP_BIN" -validate -config "$LLAMA_SWAP_TMP"
+fi
+
+# Prepare disk prefix cache directory BEFORE stopping live services so unwritable paths fail closed.
+if [[ -n "$FLARE_PASS_PREFIX_DISK" ]]; then
+  if ! mkdir -p "$FLARE_PASS_PREFIX_DISK"; then
+    echo "ERROR: Failed to create FLARE_PREFIX_CACHE_DISK directory '$FLARE_PASS_PREFIX_DISK'." >&2
+    exit 1
+  fi
 fi
 
 # Stop any running HyperFlare or previous llama-swap services now that config & cores are fully validated.
@@ -526,8 +745,16 @@ fi
 SYSTEMD_PROPS=(
   --property=LimitMEMLOCK=infinity
   --property=KillMode=control-group
+  --property=UnsetEnvironment=CUDA_DEVICE_MAX_CONNECTIONS
   --setenv="HOME=$HOME"
 )
+if [[ "$SPARK_MALLOC_TRIM" == "1" ]]; then
+  SYSTEMD_PROPS+=(
+    --setenv=MALLOC_ARENA_MAX=4
+    --setenv=MALLOC_MMAP_THRESHOLD_=65536
+    --setenv=MALLOC_TRIM_THRESHOLD_=65536
+  )
+fi
 if [[ -n "$PIN_CPUS" ]]; then
   SYSTEMD_PROPS+=(--property="CPUAffinity=$PIN_CPUS")
 fi

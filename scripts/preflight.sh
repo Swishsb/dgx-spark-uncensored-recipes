@@ -282,7 +282,30 @@ if (( IS_GB10 == 1 )); then
     warn "Could not distinguish Cortex-X925 P-cores from /proc/cpuinfo (set SPARK_CPU_AFFINITY=5-9,15-19 manually on GB10, or SPARK_CPU_AFFINITY=off)"
   fi
 
-  # 2. Heuristic static chrony config check for rtcsync (NVIDIA Forum #391208: UEFI SetTime / EC mailbox clock writes can latch GB10 clocks to 500-850 MHz).
+  # 2. GB10 EC clock-latch protection (#391208: UEFI/ACPI RTC writes via EC mailbox can latch GPU clocks to 500-850 MHz).
+  PROC_CMDLINE_FILE="${PROC_CMDLINE_FILE:-/proc/cmdline}"
+  CMDLINE_TEXT=""
+  if [[ -r "$PROC_CMDLINE_FILE" ]]; then
+    CMDLINE_TEXT="$(cat "$PROC_CMDLINE_FILE" 2>/dev/null || true)"
+  fi
+  if [[ -n "$CMDLINE_TEXT" ]]; then
+    _has_efi_rtc_bl=0
+    _has_acpi_tad_bl=0
+    if [[ "$CMDLINE_TEXT" =~ (^|[[:space:]])initcall_blacklist=([^[:space:]]*,)?efi_rtc_driver_init(,|[[:space:]]|$) ]]; then
+      _has_efi_rtc_bl=1
+    fi
+    if [[ "$CMDLINE_TEXT" =~ (^|[[:space:]])modprobe\.blacklist=([^[:space:]]*,)?acpi_tad(,|[[:space:]]|$) ]]; then
+      _has_acpi_tad_bl=1
+    fi
+    if (( _has_efi_rtc_bl == 1 && _has_acpi_tad_bl == 1 )); then
+      ok "Kernel cmdline blacklists efi_rtc_driver_init and acpi_tad (blocks EC mailbox RTC clock latch #391208)"
+    elif (( _has_efi_rtc_bl == 1 )); then
+      ok "Kernel cmdline blacklists efi_rtc_driver_init (blocks EC mailbox RTC clock latch #391208; consider also adding modprobe.blacklist=acpi_tad)"
+    else
+      warn "Kernel cmdline lacks 'initcall_blacklist=efi_rtc_driver_init modprobe.blacklist=acpi_tad' — NTP/kernel 11-minute RTC writes can latch GB10 GPU clocks to 500-850 MHz until AC power drain (NVIDIA Forum #391208)."
+    fi
+    unset _has_efi_rtc_bl _has_acpi_tad_bl
+  fi
   CHRONY_RTCSYNC_HITS=()
   for cfile in /etc/chrony/chrony.conf /etc/chrony.conf /etc/chrony/conf.d/*.conf; do
     if [[ -r "$cfile" ]] && grep -Eq '^[[:space:]]*rtcsync([[:space:]]|$)' "$cfile" 2>/dev/null; then
@@ -292,7 +315,12 @@ if (( IS_GB10 == 1 )); then
   if (( ${#CHRONY_RTCSYNC_HITS[@]} > 0 )); then
     warn "chrony 'rtcsync' is enabled in ${CHRONY_RTCSYNC_HITS[*]} — on GB10/DGX Spark this can trigger EC clock latch to 500-850 MHz under load (NVIDIA Forum #391208). Comment out 'rtcsync' and restart chrony; if clocks are already latched low, do a full AC power-off (30s unplugged)."
   elif [[ -f /etc/chrony/chrony.conf || -f /etc/chrony.conf ]]; then
-    ok "chrony static config heuristic: 'rtcsync' not found in standard chrony config files (note: other EC/RTC clock writers can still trigger #391208)"
+    ok "chrony static config heuristic: 'rtcsync' not found in standard chrony config files"
+  fi
+  if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet systemd-timesyncd 2>/dev/null; then
+    if [[ ! "$CMDLINE_TEXT" =~ (^|[[:space:]])initcall_blacklist=([^[:space:]]*,)?efi_rtc_driver_init(,|[[:space:]]|$) ]]; then
+      warn "systemd-timesyncd is active without efi_rtc_driver_init blacklisted — kernel 11-minute RTC sync can still trigger GB10 EC clock latch (#391208)."
+    fi
   fi
 
   # 3. Live GPU graphics clock check (note: clocks.max.graphics is VBIOS max; EC latch #391208 appears as 500-850 MHz current clock under load).
@@ -320,8 +348,8 @@ if (( IS_GB10 == 1 )); then
   KREL="$(uname -r 2>/dev/null || true)"
   if [[ "$KREL" == 7.0.0-1019* ]]; then
     warn "Kernel ${KREL} detected (DGX OS 7.6 known slowdown, NVIDIA Forum #383926). Upgrade to 7.0.0-1025+ and add 'cma=128M kho=off' to kernel boot parameters."
-  elif [[ "$KREL" == 7.0.0-*-nvidia* ]] && [[ -r /proc/cmdline ]]; then
-    CMDLINE="$(cat /proc/cmdline 2>/dev/null || true)"
+  elif [[ "$KREL" == 7.0.0-*-nvidia* ]] && [[ -n "$CMDLINE_TEXT" ]]; then
+    CMDLINE="$CMDLINE_TEXT"
     CMA_VAL="$(printf '%s\n' "$CMDLINE" | tr ' ' '\n' | awk -F'=' '/^cma=/ {val=$2} END {print val}')"
     HAS_KHO_OFF=0
     if [[ "$CMDLINE" =~ (^|[[:space:]])kho=off([[:space:]]|$) ]]; then
@@ -349,11 +377,34 @@ PY
     ok "Kernel: ${KREL}"
   fi
 
-  # 5. Dynamic thermal governor (sparkgov) & uptime / cold-boot check (dgx-spark-playbooks#127).
+  # 5. Dynamic thermal governor (sparkgov), CPU frequency governor & uptime / cold-boot check (dgx-spark-playbooks#127).
+  SPARKGOV_ACTIVE=0
   if command -v pgrep >/dev/null 2>&1 && pgrep -x sparkgov >/dev/null 2>&1; then
+    SPARKGOV_ACTIVE=1
     ok "Dynamic thermal governor 'sparkgov' is active"
   else
-    ok "Tip: Optional Enntity/sparkgov dynamic 20 Hz thermal governor avoids static 2,200 MHz caps under sustained thermal load"
+    ok "Tip: Enntity/sparkgov dynamic 20 Hz CPU+GPU governor outperformed static -lgc 2200 on GB10 (+3.6-5.2% cold prefill, +8.8% C=8 concurrency) while dropping idle TSOC from 57 C -> 51 C"
+  fi
+  CPUFREQ_DIR="${CPUFREQ_SYSFS_DIR:-/sys/devices/system/cpu}"
+  if (( SPARKGOV_ACTIVE == 0 )) && [[ -n "$DETECTED_PCORES" ]]; then
+    FIRST_PCORE="${DETECTED_PCORES%%[ ,-]*}"
+    GOV_FILE="${CPUFREQ_DIR}/cpu${FIRST_PCORE}/cpufreq/scaling_governor"
+    if [[ -r "$GOV_FILE" ]]; then
+      PCORE_GOV="$(tr -d '[:space:]' < "$GOV_FILE" 2>/dev/null || true)"
+      if [[ "$PCORE_GOV" == "schedutil" || "$PCORE_GOV" == "powersave" || "$PCORE_GOV" == "conservative" ]]; then
+        warn "Cortex-X925 P-core governor is static '${PCORE_GOV}' without sparkgov — P-cores can downclock to 338 MHz between 20-30 ms GPU decode steps. Use Enntity/sparkgov (recommended) or 'performance' during inference."
+      elif [[ -n "$PCORE_GOV" ]]; then
+        ok "Cortex-X925 P-core CPU governor: ${PCORE_GOV}"
+      fi
+    fi
+  fi
+  if command -v nvidia-smi >/dev/null 2>&1; then
+    PM_RAW="$(nvidia-smi --query-gpu=persistence_mode --format=csv,noheader 2>/dev/null | sed -n '1{s/^[[:space:]]*//;s/[[:space:]]*$//;p;q}' || true)"
+    if [[ "$PM_RAW" == "Disabled" ]]; then
+      warn "NVIDIA persistence mode is Disabled — enable with 'sudo nvidia-smi -pm 1' so driver state and clock caps survive idle/llama-swap reloads."
+    elif [[ "$PM_RAW" == "Enabled" ]]; then
+      ok "NVIDIA persistence mode: Enabled"
+    fi
   fi
   if [[ -r /proc/uptime ]]; then
     UPTIME_DAYS="$(awk '{printf "%d", $1/86400}' /proc/uptime 2>/dev/null || echo 0)"
@@ -373,7 +424,7 @@ PY
     fi
   fi
 
-  # 7. vm.swappiness check on 128 GB unified memory.
+  # 7. vm.swappiness, GB10 kcompactd prefill-stall guard (#1671/#1675), NUMA/VM sysctls, shmem THP & page size checks.
   VM_SWAPPINESS_FILE="${VM_SWAPPINESS_FILE:-/proc/sys/vm/swappiness}"
   if [[ -r "$VM_SWAPPINESS_FILE" ]]; then
     SWAPPINESS="$(tr -d '[:space:]' < "$VM_SWAPPINESS_FILE" 2>/dev/null || true)"
@@ -384,6 +435,66 @@ PY
         ok "vm.swappiness=${SWAPPINESS} (<= 10, UMA-friendly)"
       fi
     fi
+  fi
+
+  # 8. GB10 kcompactd prefill-stall guard (NVIDIA/hyperflare-inference#1671 & #1675: cuts 4K TTFT under compaction 4,011ms -> 1,177ms).
+  VM_COMPACT_UNEVICTABLE_FILE="${VM_COMPACT_UNEVICTABLE_FILE:-/proc/sys/vm/compact_unevictable_allowed}"
+  if [[ -r "$VM_COMPACT_UNEVICTABLE_FILE" ]]; then
+    COMPACT_UNEV="$(tr -d '[:space:]' < "$VM_COMPACT_UNEVICTABLE_FILE" 2>/dev/null || true)"
+    if [[ "$COMPACT_UNEV" == "0" ]]; then
+      ok "vm.compact_unevictable_allowed=0 (blocks kcompactd migration of mlocked Flare pages; pair with HYPERFLARE_PR_NUMBERS='1302 1675')"
+    elif _is_uint "$COMPACT_UNEV"; then
+      warn "vm.compact_unevictable_allowed=${COMPACT_UNEV} (default 1) — kcompactd can migrate Flare pages and cause 3-4x GB10 prefill stalls (4,011ms vs 1,177ms, hyperflare-inference#1671/#1675). Fix: echo 'vm.compact_unevictable_allowed=0' | sudo tee /etc/sysctl.d/90-flare.conf && sudo sysctl -p /etc/sysctl.d/90-flare.conf (and build with HYPERFLARE_PR_NUMBERS='1302 1675')."
+    fi
+  fi
+  VM_COMPACT_PROACT_FILE="${VM_COMPACT_PROACT_FILE:-/proc/sys/vm/compaction_proactiveness}"
+  if [[ -r "$VM_COMPACT_PROACT_FILE" ]]; then
+    COMPACT_PROACT="$(tr -d '[:space:]' < "$VM_COMPACT_PROACT_FILE" 2>/dev/null || true)"
+    if [[ "$COMPACT_PROACT" == "0" && "${COMPACT_UNEV:-1}" != "0" ]]; then
+      warn "vm.compaction_proactiveness=0 without vm.compact_unevictable_allowed=0 can fragment UMA over hours (#1671); prefer vm.compact_unevictable_allowed=0 + PR #1675."
+    fi
+  fi
+
+  # 9. AutoNUMA, zone reclaim, shmem THP (eos/src/unix.rs:510), dirty writeback, max_map_count & kernel page size.
+  VM_NUMA_BALANCING_FILE="${VM_NUMA_BALANCING_FILE:-/proc/sys/kernel/numa_balancing}"
+  if [[ -r "$VM_NUMA_BALANCING_FILE" ]]; then
+    NUMA_BAL="$(tr -d '[:space:]' < "$VM_NUMA_BALANCING_FILE" 2>/dev/null || true)"
+    if [[ "$NUMA_BAL" == "0" ]]; then
+      ok "kernel.numa_balancing=0 (no AutoNUMA hinting faults on coherent UMA)"
+    elif _is_uint "$NUMA_BAL"; then
+      warn "kernel.numa_balancing=${NUMA_BAL} (expected 0 on GB10 coherent UMA to prevent periodic NUMA hinting faults). Fix: sudo sysctl -w kernel.numa_balancing=0"
+    fi
+  fi
+  VM_ZONE_RECLAIM_FILE="${VM_ZONE_RECLAIM_FILE:-/proc/sys/vm/zone_reclaim_mode}"
+  if [[ -r "$VM_ZONE_RECLAIM_FILE" ]]; then
+    ZONE_REC="$(tr -d '[:space:]' < "$VM_ZONE_RECLAIM_FILE" 2>/dev/null || true)"
+    if _is_uint "$ZONE_REC" && (( ZONE_REC != 0 )); then
+      warn "vm.zone_reclaim_mode=${ZONE_REC} (expected 0 on GB10 UMA to avoid stalling local-zone reclaim loops)."
+    fi
+  fi
+  if [[ -r "${THP_DIR}/shmem_enabled" ]]; then
+    THP_SHMEM="$(sed -nE 's/.*\[([^]]+)\].*/\1/p' "${THP_DIR}/shmem_enabled" | head -n1)"
+    if [[ "$THP_SHMEM" == "never" || "$THP_SHMEM" == "deny" ]]; then
+      warn "transparent_hugepage/shmem_enabled=${THP_SHMEM} (eos/src/unix.rs:510 checks shmem_enabled for Selene shared-memory hugepages; consider 'advise' or 'within_size')."
+    elif [[ -n "$THP_SHMEM" ]]; then
+      ok "Transparent hugepages shmem_enabled=${THP_SHMEM}"
+    fi
+  fi
+  VM_MAX_MAP_FILE="${VM_MAX_MAP_FILE:-/proc/sys/vm/max_map_count}"
+  if [[ -r "$VM_MAX_MAP_FILE" ]]; then
+    MAX_MAPS="$(tr -d '[:space:]' < "$VM_MAX_MAP_FILE" 2>/dev/null || true)"
+    if _is_uint "$MAX_MAPS" && (( ${#MAX_MAPS} <= 9 && MAX_MAPS < 262144 )); then
+      warn "vm.max_map_count=${MAX_MAPS} (< 262144) — consider raising to 2097152 for long-context (256K-1M) / multi-mapping workloads."
+    fi
+  fi
+  if command -v getconf >/dev/null 2>&1; then
+    HOST_PAGESIZE="$(getconf PAGESIZE 2>/dev/null || true)"
+    if _is_uint "$HOST_PAGESIZE"; then
+      ok "Kernel base page size: $(( HOST_PAGESIZE / 1024 )) KiB (note: exported HyperFlare cores are page-size specific)"
+    fi
+  fi
+  if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet gdm3 2>/dev/null; then
+    ok "Note: desktop display manager (gdm3) is active; headless Sparks can reclaim ~2 GiB framebuffer RAM via 'sudo systemctl set-default multi-user.target && sudo systemctl disable gdm3'"
   fi
 fi
 
