@@ -58,26 +58,12 @@ _checkout_ref() {
   )
 }
 
-echo "=== 1. Clone/update & build official NVIDIA/hyperflare-inference (${HYPERFLARE_REF}) ==="
-if [[ ! -d "$FLARE_ROOT/hyperflare" ]]; then
-  git clone https://github.com/NVIDIA/hyperflare-inference.git "$FLARE_ROOT/hyperflare"
-fi
-_checkout_ref "$FLARE_ROOT/hyperflare" "$HYPERFLARE_REF"
-(
-  cd "$FLARE_ROOT/hyperflare/flare-cli"
-  cargo build --release --locked
-)
-
-echo "=== 2. Clone/update & sync official local-inference-lab/hyperflare-recipes (${RECIPES_REF}) ==="
-if [[ ! -d "$FLARE_ROOT/recipes" ]]; then
-  git clone https://github.com/local-inference-lab/hyperflare-recipes.git "$FLARE_ROOT/recipes"
-fi
-_checkout_ref "$FLARE_ROOT/recipes" "$RECIPES_REF"
-
-if [[ -n "$RECIPES_PR_NUMBERS" ]]; then
-  echo "=== Merging optional upstream hyperflare-recipes PR(s): ${RECIPES_PR_NUMBERS} ==="
+_merge_upstream_prs() {
+  local repo_dir="$1" gh_repo="$2" env_name="$3" pr_numbers="$4"
+  [[ -n "$pr_numbers" ]] || return 0
+  echo "=== Merging optional upstream ${gh_repo} PR(s): ${pr_numbers} ==="
   (
-    cd "$FLARE_ROOT/recipes"
+    cd "$repo_dir"
     git checkout -B spark-local-prs HEAD
 
     # Combined patch-id of PR head vs its merge-base with current HEAD.
@@ -95,11 +81,11 @@ if [[ -n "$RECIPES_PR_NUMBERS" ]]; then
       printf '%s\n' "$_FIRST_PARENT_PATCH_IDS"
     }
 
-    # True when this PR's changes are already in the current recipes tree.
+    # True when this PR's changes are already in the current tree.
     # Covers merge-commit landings (PR head is an ancestor) and squash landings
     # (PR head is not an ancestor, but the combined diff matches a landed commit).
     # Pass thorough=1 to scan first-parent patch-ids when cheaper checks miss.
-    _recipes_pr_already_present() {
+    _pr_already_present() {
       local pr="$1"
       local thorough="${2:-0}"
       local pr_ref="refs/remotes/origin/pr-${pr}"
@@ -110,13 +96,13 @@ if [[ -n "$RECIPES_PR_NUMBERS" ]]; then
       fi
 
       cherry="$(git cherry HEAD "$pr_ref" 2>/dev/null || true)"
-      if [[ -n "$cherry" ]] && ! printf '%s\n' "$cherry" | grep -q '^+'; then
+      if [[ -n "$cherry" ]] && ! grep -q '^+' <<< "$cherry"; then
         return 0
       fi
 
       if command -v curl >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
         json="$(curl -fsSL --max-time 10 -H 'Accept: application/vnd.github+json' \
-          "https://api.github.com/repos/local-inference-lab/hyperflare-recipes/pulls/${pr}" 2>/dev/null || true)"
+          "https://api.github.com/repos/${gh_repo}/pulls/${pr}" 2>/dev/null || true)"
         if [[ -n "$json" ]]; then
           parsed="$(printf '%s' "$json" | python3 -c 'import json,sys
 try:
@@ -137,8 +123,8 @@ print(d.get("merge_commit_sha") or "")
               return 0
             fi
             # Merged upstream, but this checkout does not contain the landing commit
-            # (for example a pinned RECIPES_REF from before the merge). Keep going
-            # so the PR can still be applied locally.
+            # (for example a pinned ref from before the merge). Keep going so the PR
+            # can still be applied locally.
           elif [[ "$merged" == "0" && "$thorough" != "1" ]]; then
             return 1
           fi
@@ -169,34 +155,52 @@ print(d.get("merge_commit_sha") or "")
       return 1
     }
 
-    IFS=', ' read -r -a _pr_list <<< "$RECIPES_PR_NUMBERS"
+    IFS=', ' read -r -a _pr_list <<< "$pr_numbers"
     for _pr in ${_pr_list[@]+"${_pr_list[@]}"}; do
       [[ -z "$_pr" ]] && continue
       if [[ ! "$_pr" =~ ^[0-9]+$ ]]; then
-        echo "ERROR: Invalid PR number '$_pr' in RECIPES_PR_NUMBERS (expected positive integers)." >&2
+        echo "ERROR: Invalid PR number '$_pr' in ${env_name} (expected positive integers)." >&2
         exit 1
       fi
-      echo "  -> Fetching PR #${_pr}..."
-      git fetch origin "pull/${_pr}/head:refs/remotes/origin/pr-${_pr}"
-      if _recipes_pr_already_present "$_pr" 0; then
-        echo "  -> Skipping PR #${_pr}: already present in the current recipes tree (no-op)."
+      echo "  -> Fetching ${gh_repo} PR #${_pr}..."
+      git fetch origin "+pull/${_pr}/head:refs/remotes/origin/pr-${_pr}"
+      if _pr_already_present "$_pr" 0; then
+        echo "  -> Skipping PR #${_pr}: already present in the current tree (no-op)."
         continue
       fi
       echo "  -> Merging PR #${_pr}..."
       if ! git -c user.name="Spark Local" -c user.email="local@localhost" \
           merge --no-edit --no-ff "refs/remotes/origin/pr-${_pr}"; then
         git merge --abort >/dev/null 2>&1 || true
-        if _recipes_pr_already_present "$_pr" 1; then
-          echo "  -> Skipping PR #${_pr}: already present in the current recipes tree (no-op)."
+        if _pr_already_present "$_pr" 1; then
+          echo "  -> Skipping PR #${_pr}: already present in the current tree (no-op)."
           continue
         fi
-        echo "ERROR: Failed to cleanly merge upstream hyperflare-recipes PR #${_pr}." >&2
-        echo "       (If PR #${_pr} conflicts with another listed PR, remove one of them from RECIPES_PR_NUMBERS.)" >&2
+        echo "ERROR: Failed to cleanly merge upstream ${gh_repo} PR #${_pr}." >&2
+        echo "       (If PR #${_pr} conflicts with another listed PR, remove one of them from ${env_name}.)" >&2
         exit 1
       fi
     done
   )
+}
+
+echo "=== 1. Clone/update & build official NVIDIA/hyperflare-inference (${HYPERFLARE_REF}) ==="
+if [[ ! -d "$FLARE_ROOT/hyperflare" ]]; then
+  git clone https://github.com/NVIDIA/hyperflare-inference.git "$FLARE_ROOT/hyperflare"
 fi
+_checkout_ref "$FLARE_ROOT/hyperflare" "$HYPERFLARE_REF"
+_merge_upstream_prs "$FLARE_ROOT/hyperflare" "NVIDIA/hyperflare-inference" "HYPERFLARE_PR_NUMBERS" "$HYPERFLARE_PR_NUMBERS"
+(
+  cd "$FLARE_ROOT/hyperflare/flare-cli"
+  cargo build --release --locked
+)
+
+echo "=== 2. Clone/update & sync official local-inference-lab/hyperflare-recipes (${RECIPES_REF}) ==="
+if [[ ! -d "$FLARE_ROOT/recipes" ]]; then
+  git clone https://github.com/local-inference-lab/hyperflare-recipes.git "$FLARE_ROOT/recipes"
+fi
+_checkout_ref "$FLARE_ROOT/recipes" "$RECIPES_REF"
+_merge_upstream_prs "$FLARE_ROOT/recipes" "local-inference-lab/hyperflare-recipes" "RECIPES_PR_NUMBERS" "$RECIPES_PR_NUMBERS"
 
 (
   cd "$FLARE_ROOT/recipes"
@@ -205,17 +209,27 @@ fi
   export FLASHINFER_BUILD_NO_PIP=1
   if [[ "$HYPERFLARE_REF" == "main" && "$RECIPES_REF" == "main" ]]; then
     if [[ -x .venv/bin/python && -f scripts/dev_env.py ]]; then
-      .venv/bin/python scripts/dev_env.py upgrade
+      if [[ -n "$HYPERFLARE_PR_NUMBERS" ]]; then
+        # Upgrade flashinfer only so we don't compile upstream flare-heliopause twice before linking local PRs below.
+        .venv/bin/python scripts/dev_env.py upgrade --flashinfer
+      else
+        .venv/bin/python scripts/dev_env.py upgrade
+      fi
     else
       uv sync --extra test
     fi
   else
-    # Honor pinned RECIPES_REF lockfile; when HYPERFLARE_REF is pinned,
-    # also link ignition + flare-heliopause from the pinned local hyperflare checkout.
+    # Honor pinned RECIPES_REF lockfile.
     uv sync --extra test
-    if [[ "$HYPERFLARE_REF" != "main" && -x .venv/bin/python && -f scripts/dev_env.py ]]; then
-      .venv/bin/python scripts/dev_env.py link --no-sync --flare "$FLARE_ROOT/hyperflare"
+  fi
+  # When HYPERFLARE_REF is pinned or local HYPERFLARE_PR_NUMBERS were merged (e.g. #1302 --no-gpu-kv-codec),
+  # link ignition + flare-heliopause from the local hyperflare checkout into the recipes venv.
+  if [[ "$HYPERFLARE_REF" != "main" || -n "$HYPERFLARE_PR_NUMBERS" ]]; then
+    if [[ ! -x .venv/bin/python || ! -f scripts/dev_env.py ]]; then
+      echo "ERROR: Cannot link local hyperflare checkout ($FLARE_ROOT/hyperflare): .venv/bin/python or scripts/dev_env.py is missing." >&2
+      exit 1
     fi
+    .venv/bin/python scripts/dev_env.py link --no-sync --flare "$FLARE_ROOT/hyperflare"
   fi
 )
 

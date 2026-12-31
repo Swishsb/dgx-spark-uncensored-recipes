@@ -1,15 +1,19 @@
 #!/usr/bin/env bash
-# Measure single-stream decode tok/s and warm-prefix TTFT against the live
+# Measure single-stream (BENCH_CONCURRENCY=1) or multi-thread concurrent
+# (BENCH_CONCURRENCY=4..16) decode tok/s and warm-prefix TTFT against the live
 # OpenAI-compatible server (HyperFlare or vLLM). Does not start or stop engines.
 #
 # Usage:
 #   MODEL=nano    ./scripts/bench.sh
 #   MODEL=glimmer ./scripts/bench.sh
+#   BENCH_CONCURRENCY=8 BENCH_RUNS=3 MODEL=nano ./scripts/bench.sh
 #   BENCH_RUNS=5 BENCH_MAX_TOKENS=256 MODEL=nano ./scripts/bench.sh
 #
-# Prints per-run TTFT (warm, ms), decode tok/s after the first token, and
-# end-to-end tok/s. Numbers are measurements of *this* Spark; do not treat them
-# as a claimed speedup until you A/B two configs on the same box.
+# Prints per-run TTFT (warm when BENCH_WARMUP>0, cold otherwise; ms), decode tok/s
+# after the first token, and end-to-end tok/s (plus aggregate tok/s across all
+# threads when BENCH_CONCURRENCY > 1).
+# Numbers are measurements of *this* Spark; do not treat them as a claimed speedup
+# until you A/B two configs on the same box.
 set -euo pipefail
 
 # shellcheck source=common.sh
@@ -23,19 +27,24 @@ fi
 BENCH_RUNS="${BENCH_RUNS:-3}"
 BENCH_MAX_TOKENS="${BENCH_MAX_TOKENS:-256}"
 BENCH_WARMUP="${BENCH_WARMUP:-1}"
+BENCH_CONCURRENCY="${BENCH_CONCURRENCY:-1}"
 BENCH_PROMPT="${BENCH_PROMPT:-Write a Python function that returns the nth Fibonacci number using iteration. Keep the explanation to two sentences.}"
 BENCH_TIMEOUT="${BENCH_TIMEOUT:-300}"
 
-if [[ ! "$BENCH_RUNS" =~ ^[0-9]+$ ]] || (( BENCH_RUNS < 1 )); then
-  echo "ERROR: Invalid BENCH_RUNS='$BENCH_RUNS' (expected integer >= 1)." >&2
+if ! _is_uint "$BENCH_RUNS" || (( BENCH_RUNS < 1 )); then
+  echo "ERROR: Invalid BENCH_RUNS='$BENCH_RUNS' (expected canonical integer >= 1)." >&2
   exit 1
 fi
-if [[ ! "$BENCH_MAX_TOKENS" =~ ^[0-9]+$ ]] || (( BENCH_MAX_TOKENS < 8 )); then
-  echo "ERROR: Invalid BENCH_MAX_TOKENS='$BENCH_MAX_TOKENS' (expected integer >= 8)." >&2
+if ! _is_uint "$BENCH_MAX_TOKENS" || (( BENCH_MAX_TOKENS < 8 )); then
+  echo "ERROR: Invalid BENCH_MAX_TOKENS='$BENCH_MAX_TOKENS' (expected canonical integer >= 8)." >&2
   exit 1
 fi
-if [[ ! "$BENCH_WARMUP" =~ ^[0-9]+$ ]]; then
-  echo "ERROR: Invalid BENCH_WARMUP='$BENCH_WARMUP' (expected integer >= 0)." >&2
+if ! _is_uint "$BENCH_WARMUP"; then
+  echo "ERROR: Invalid BENCH_WARMUP='$BENCH_WARMUP' (expected canonical integer >= 0)." >&2
+  exit 1
+fi
+if ! _is_uint "$BENCH_CONCURRENCY" || (( BENCH_CONCURRENCY < 1 )); then
+  echo "ERROR: Invalid BENCH_CONCURRENCY='$BENCH_CONCURRENCY' (expected canonical integer >= 1)." >&2
   exit 1
 fi
 if ! python3 -c '
@@ -53,14 +62,15 @@ fi
 BASE_URL="http://${PROBE_HOST}:${PORT}"
 
 echo "=== Bench target ==="
-API_KEY="$API_KEY" python3 - "$BASE_URL" "$SERVED_MODEL_NAME" "$MODEL" "$BENCH_RUNS" "$BENCH_MAX_TOKENS" "$BENCH_WARMUP" "$BENCH_PROMPT" "$BENCH_TIMEOUT" <<'PY'
-import json, os, statistics, sys, time, urllib.error, urllib.request
+API_KEY="$API_KEY" python3 - "$BASE_URL" "$SERVED_MODEL_NAME" "$MODEL" "$BENCH_RUNS" "$BENCH_MAX_TOKENS" "$BENCH_WARMUP" "$BENCH_CONCURRENCY" "$BENCH_PROMPT" "$BENCH_TIMEOUT" <<'PY'
+import concurrent.futures, json, os, statistics, sys, time, urllib.error, urllib.request
 
-base_url, model_id, kind, runs, max_tokens, warmup, prompt, timeout = sys.argv[1:]
+base_url, model_id, kind, runs, max_tokens, warmup, concurrency, prompt, timeout = sys.argv[1:]
 api_key = os.environ.get("API_KEY", "")
 runs = int(runs)
 max_tokens = int(max_tokens)
 warmup = int(warmup)
+concurrency = int(concurrency)
 timeout = float(timeout)
 
 def headers(content_type=False):
@@ -84,16 +94,22 @@ except Exception as exc:
 ids = [m["id"] for m in models_data.get("data", []) if isinstance(m, dict) and "id" in m]
 if model_id not in ids:
     raise SystemExit(f"ERROR: Expected {model_id!r} in {ids} (pass MODEL=nano or MODEL=glimmer to match the running server)")
+ttft_label = "warm" if warmup > 0 else "cold"
 print(f"[OK] /v1/models advertises: {ids}")
-print(f"  URL:     {base_url}/v1")
-print(f"  Model:   {kind} / {model_id}")
-print(f"  Runs:    warmup={warmup} measured={runs} max_tokens={max_tokens}")
-print("  Note:    TTFT is warm-prefix (identical prompt across runs). Label results with the Spark/GB10 you measured.")
+print(f"  URL:         {base_url}/v1")
+print(f"  Model:       {kind} / {model_id}")
+print(f"  Concurrency: {concurrency} stream(s)")
+print(f"  Runs:        warmup={warmup} measured={runs} max_tokens={max_tokens}")
+if warmup > 0:
+    print("  Note:        TTFT is warm-prefix (identical prompt across runs after warmup). Label results with the Spark/GB10 you measured.")
+else:
+    print("  Note:        BENCH_WARMUP=0 (run 1 TTFT is cold/unwarmed; subsequent runs share prompt prefix). Label results with the Spark/GB10 you measured.")
 
-def sampling():
+def sampling(stream_idx=0):
+    user_prompt = prompt if concurrency == 1 else f"[Stream {stream_idx + 1}] {prompt}"
     body = {
         "model": model_id,
-        "messages": [{"role": "user", "content": prompt}],
+        "messages": [{"role": "user", "content": user_prompt}],
         "reasoning_effort": "low",
         "temperature": 1.0,
         "max_tokens": max_tokens,
@@ -106,39 +122,58 @@ def sampling():
         body.update({"top_p": 1.0, "min_p": 0.005})
     return body
 
-def one_run():
+def one_stream(stream_idx=0):
     req = urllib.request.Request(
         f"{base_url}/v1/chat/completions",
-        data=json.dumps(sampling()).encode("utf-8"),
+        data=json.dumps(sampling(stream_idx)).encode("utf-8"),
         headers=headers(content_type=True),
         method="POST",
     )
     t0 = time.perf_counter()
+    t1 = None
     ttft = None
     usage = {}
     text_chars = 0
     finish_reason = None
+    saw_done = False
+    event_type = None
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             # Iterate line-by-line (readline/read1) so chunked SSE events are never
             # buffered past the first token.
             for raw_line in resp:
                 line = raw_line.strip()
-                if not line or not line.startswith(b"data:"):
+                if not line:
+                    event_type = None
+                    continue
+                if line.startswith(b"event:"):
+                    event_type = line[6:].strip().decode("utf-8", "replace").lower()
+                    continue
+                if not line.startswith(b"data:"):
                     continue
                 payload = line[5:].strip()
                 if payload == b"[DONE]":
-                    continue
+                    # Timestamp immediately at [DONE] before socket teardown/close.
+                    t1 = time.perf_counter()
+                    saw_done = True
+                    break
                 try:
                     event = json.loads(payload.decode("utf-8"))
-                except json.JSONDecodeError:
-                    continue
+                except json.JSONDecodeError as exc:
+                    raise RuntimeError(f"Malformed SSE JSON on stream {stream_idx + 1}: {exc}") from exc
+                if event_type == "error" or (isinstance(event, dict) and event.get("error")):
+                    err_obj = event.get("error") if isinstance(event, dict) else event
+                    raise RuntimeError(f"SSE error event on stream {stream_idx + 1}: {err_obj}")
+                if not isinstance(event, dict):
+                    raise RuntimeError(f"Unexpected non-object SSE payload on stream {stream_idx + 1}: {event!r}")
                 if event.get("usage"):
                     usage = event["usage"]
                 choices = event.get("choices") or []
                 if not choices:
                     continue
                 choice = choices[0]
+                if not isinstance(choice, dict):
+                    continue
                 finish_reason = choice.get("finish_reason") or finish_reason
                 delta = choice.get("delta") or {}
                 piece = (
@@ -151,8 +186,15 @@ def one_run():
                 text_chars += len(piece)
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", "replace")
-        raise SystemExit(f"ERROR: HTTP {exc.code} from chat completions: {detail[:500]}") from exc
-    t1 = time.perf_counter()
+        raise RuntimeError(f"HTTP {exc.code} from chat completions on stream {stream_idx + 1}: {detail[:500]}") from exc
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise RuntimeError(f"Request failed on stream {stream_idx + 1}: {exc}") from exc
+    if t1 is None:
+        t1 = time.perf_counter()
+    if not saw_done:
+        raise RuntimeError(f"Truncated SSE stream on stream {stream_idx + 1}: missing [DONE] sentinel (finish_reason={finish_reason!r}, chars={text_chars})")
+    if finish_reason is None:
+        raise RuntimeError(f"Incomplete SSE stream on stream {stream_idx + 1}: missing finish_reason (chars={text_chars})")
     total = max(t1 - t0, 1e-6)
     saw_first_token = ttft is not None
     completion = usage.get("completion_tokens")
@@ -160,6 +202,8 @@ def one_run():
     decode_tps = None
     e2e_tps = None
     valid_completion = isinstance(completion, int) and not isinstance(completion, bool) and completion > 0
+    if not valid_completion and text_chars == 0:
+        raise RuntimeError(f"Empty SSE completion on stream {stream_idx + 1}: no streamed text and no completion_tokens usage")
     if valid_completion:
         e2e_tps = completion / total
         # First generated token is counted in TTFT; remaining tokens form decode.
@@ -167,6 +211,8 @@ def one_run():
             decode_tps = (completion - 1) / (total - ttft)
     return {
         "ttft_ms": (ttft * 1000.0) if saw_first_token else None,
+        "t_first": (t0 + ttft) if saw_first_token else None,
+        "t_end": t1,
         "total_s": total,
         "completion_tokens": completion,
         "prompt_tokens": prompt_toks,
@@ -176,25 +222,93 @@ def one_run():
         "text_chars": text_chars,
     }
 
+def one_batch():
+    if concurrency == 1:
+        try:
+            r = one_stream(0)
+        except RuntimeError as exc:
+            raise SystemExit(f"ERROR: {exc}") from exc
+        return {
+            "ttft_ms": r["ttft_ms"],
+            "decode_tok_s": r["decode_tok_s"],
+            "e2e_tok_s": r["e2e_tok_s"],
+            "agg_decode_tok_s": r["decode_tok_s"],
+            "agg_e2e_tok_s": r["e2e_tok_s"],
+            "completion_tokens": r["completion_tokens"],
+            "finish_reason": r["finish_reason"],
+            "streams": [r],
+        }
+    t_batch0 = time.perf_counter()
+    results = []
+    errors = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as pool:
+        futs = [pool.submit(one_stream, idx) for idx in range(concurrency)]
+        for f in futs:
+            try:
+                results.append(f.result())
+            except Exception as exc:
+                errors.append(str(exc))
+    if errors:
+        raise SystemExit(f"ERROR: Batch failed ({len(errors)}/{concurrency} stream(s) failed): {'; '.join(errors[:3])}")
+    t_end_max = max(r["t_end"] for r in results)
+    wall = max(t_end_max - t_batch0, 1e-6)
+    ttfts = [r["ttft_ms"] for r in results if isinstance(r["ttft_ms"], float)]
+    decs = [r["decode_tok_s"] for r in results if isinstance(r["decode_tok_s"], float)]
+    e2es = [r["e2e_tok_s"] for r in results if isinstance(r["e2e_tok_s"], float)]
+    comp_vals = [r["completion_tokens"] for r in results if isinstance(r["completion_tokens"], int) and not isinstance(r["completion_tokens"], bool) and r["completion_tokens"] > 0]
+    total_comp = sum(comp_vals) if len(comp_vals) == concurrency else None
+    agg_e2e = (total_comp / wall) if total_comp is not None else None
+    first_ts = [r["t_first"] for r in results if isinstance(r["t_first"], float)]
+    agg_dec = None
+    if total_comp is not None and len(first_ts) == concurrency and total_comp > concurrency:
+        dec_wall = t_end_max - min(first_ts)
+        if dec_wall > 0:
+            agg_dec = (total_comp - concurrency) / dec_wall
+    return {
+        "ttft_ms": statistics.median(ttfts) if ttfts else None,
+        "decode_tok_s": statistics.median(decs) if decs else None,
+        "e2e_tok_s": statistics.median(e2es) if e2es else None,
+        "agg_decode_tok_s": agg_dec,
+        "agg_e2e_tok_s": agg_e2e,
+        "completion_tokens": total_comp,
+        "finish_reason": ",".join(sorted({str(r["finish_reason"]) for r in results})),
+        "streams": results,
+    }
+
 for i in range(warmup):
-    result = one_run()
+    result = one_batch()
     ttft_s = f"{result['ttft_ms']:.1f} ms" if isinstance(result["ttft_ms"], float) else "n/a"
-    decode_s = f"{result['decode_tok_s']:.2f}" if isinstance(result["decode_tok_s"], float) else "n/a"
-    print(f"[warmup {i+1}/{warmup}] TTFT (warm) {ttft_s}  decode {decode_s} tok/s")
+    if concurrency == 1:
+        decode_s = f"{result['decode_tok_s']:.2f}" if isinstance(result["decode_tok_s"], float) else "n/a"
+        print(f"[warmup {i+1}/{warmup}] TTFT {ttft_s}  decode {decode_s} tok/s")
+    else:
+        agg_s = f"{result['agg_e2e_tok_s']:.2f}" if isinstance(result["agg_e2e_tok_s"], float) else "n/a"
+        print(f"[warmup {i+1}/{warmup} C={concurrency}] median TTFT {ttft_s}  agg_e2e {agg_s} tok/s")
 
 measured = []
 for i in range(runs):
-    result = one_run()
+    result = one_batch()
     measured.append(result)
     ttft_s = f"{result['ttft_ms']:.1f} ms" if isinstance(result["ttft_ms"], float) else "n/a"
     decode_s = f"{result['decode_tok_s']:.2f}" if isinstance(result["decode_tok_s"], float) else "n/a"
     e2e_s = f"{result['e2e_tok_s']:.2f}" if isinstance(result["e2e_tok_s"], float) else "n/a"
-    print(
-        f"[run {i+1}/{runs}] TTFT (warm) {ttft_s}  "
-        f"decode {decode_s} tok/s  e2e {e2e_s} tok/s  "
-        f"completion_tokens={result['completion_tokens']}  "
-        f"finish={result['finish_reason']}"
-    )
+    run_ttft_tag = "warm" if (warmup > 0 or i > 0) else "cold"
+    if concurrency == 1:
+        print(
+            f"[run {i+1}/{runs}] TTFT ({run_ttft_tag}) {ttft_s}  "
+            f"decode {decode_s} tok/s  e2e {e2e_s} tok/s  "
+            f"completion_tokens={result['completion_tokens']}  "
+            f"finish={result['finish_reason']}"
+        )
+    else:
+        agg_dec_s = f"{result['agg_decode_tok_s']:.2f}" if isinstance(result["agg_decode_tok_s"], float) else "n/a"
+        agg_e2e_s = f"{result['agg_e2e_tok_s']:.2f}" if isinstance(result["agg_e2e_tok_s"], float) else "n/a"
+        print(
+            f"[run {i+1}/{runs} C={concurrency}] median TTFT ({run_ttft_tag}) {ttft_s}  "
+            f"agg_decode {agg_dec_s} tok/s  agg_e2e {agg_e2e_s} tok/s  "
+            f"per_stream_decode {decode_s} tok/s  total_tokens={result['completion_tokens']}  "
+            f"finish={result['finish_reason']}"
+        )
 
 def median(key):
     vals = [row[key] for row in measured if isinstance(row.get(key), (int, float))]
@@ -205,9 +319,17 @@ def median(key):
 ttft = median("ttft_ms")
 decode = median("decode_tok_s")
 e2e = median("e2e_tok_s")
+median_ttft_label = f"TTFT ({ttft_label}):"
 print("=== Median ===")
-print(f"  TTFT (warm):   {ttft:.1f} ms" if ttft is not None else "  TTFT (warm):   n/a")
-print(f"  Decode tok/s:  {decode:.2f}" if decode is not None else "  Decode tok/s:  n/a (need >1 streamed completion token with usage)")
-print(f"  End-to-end:    {e2e:.2f} tok/s" if e2e is not None else "  End-to-end:    n/a")
+print(f"  {median_ttft_label:<19} {ttft:.1f} ms" if ttft is not None else f"  {median_ttft_label:<19} n/a")
+if concurrency > 1:
+    agg_dec = median("agg_decode_tok_s")
+    agg_e2e = median("agg_e2e_tok_s")
+    print(f"  Agg decode (C={concurrency}):  {agg_dec:.2f} tok/s" if agg_dec is not None else f"  Agg decode (C={concurrency}):  n/a")
+    print(f"  Agg e2e (C={concurrency}):     {agg_e2e:.2f} tok/s" if agg_e2e is not None else f"  Agg e2e (C={concurrency}):     n/a")
+    print(f"  Per-stream decode:  {decode:.2f} tok/s" if decode is not None else "  Per-stream decode:  n/a")
+else:
+    print(f"  Decode tok/s:       {decode:.2f}" if decode is not None else "  Decode tok/s:       n/a (need >1 streamed completion token with usage)")
+    print(f"  End-to-end:         {e2e:.2f} tok/s" if e2e is not None else "  End-to-end:         n/a")
 print("A/B two configs on this same server host; do not compare these medians to numbers measured on other GPUs.")
 PY
