@@ -88,35 +88,49 @@ MODEL=glimmer ./scripts/verify.sh
 
 **Lossless HyperFlare speed options (0% quality loss):**
 * **Faster one-time export:** `FLARE_AUTOTUNE_EFFORT=default` (default is `audit` for max GB10 tok/s).
-* **Tune speculative depth:** Nano `OPT1` defaults to `MTP_DRAFT_TOKENS=5` (`7` is fastest on code; export at `7` to test `3`/`5`/`7` at start without re-exporting). Glimmer defaults to `GLIMMER_FLARE_DRAFT_TOKENS=11` (up to `15`).
-* **Bit-exact lossless BF12 `lm_head` (`#552`), 1M Glimmer context (`#654`), zero-copy `[K;V]` MTP absorb (`#543`), Blackwell PDL / gated-norm MXFP8 / single-pass routed norm (`#631`), Mistral 5 conv rollback overlap (`#630`), Glimmer draft NVFP4 flags (`#805`/`#807`), and Glimmer low-token MLP auto (`#832`) are merged in `main`:** `FLARE_LM_HEAD_QUANT=auto` automatically enables `--lm-head-quantization bf12` (`-25%` `lm_head` bandwidth, 0-bit loss) on pure upstream `main`, and Glimmer defaults to full **1M** (`1,048,576`) context out of the box. After updating recipes, **re-export / re-prepare both cores**. `#631` kernel measurements were on SM120 (RTX PRO 6000). `#630` kernel measurements were on SM120 (RTX PRO 6000). `#832` live serving A/B was on SM121 GB10 TP1/TP2.
+* **Tune speculative depth:** Nano `OPT1` defaults to `MTP_DRAFT_TOKENS=5` (`7` is fastest on code; export at `7` to test `3`/`5`/`7` at start without re-exporting — `#810` adds adaptive widths `W=3`/`W=5` so `k=7` avoids wasted padding). Glimmer defaults to `GLIMMER_FLARE_DRAFT_TOKENS=11` (up to `15`).
+* **Latest 100% lossless SM121 / GB10 kernels already merged into `main`:** Bit-exact lossless BF12 `lm_head` (`#552`), lossless MXFP4 CSF scales (`#638`), 1M Glimmer context (`#654`), zero-copy `[K;V]` MTP absorb (`#543`), Blackwell PDL / single-pass routed norm (`#631`), Mistral 5 conv rollback overlap (`#630`), **default-on SM121 persistent MoE decode megakernels (`#746` + `flashinfer#786`)**, SM121 `gdp_decode` PDL (`flashinfer#847`, −7.0% to −14.5% verify on GB10) & DSMEM router (`flashinfer#989`), adaptive MTP widths `W=3`/`W=5` (`#810`), Glimmer decoder fusions (`#788`), Glimmer low-token W4A16 MLP (`#832`), Glimmer draft-body NVFP4 (`#807`), and `flare doctor` Linux THP host preflight (`hyperflare-inference#1433`). After updating recipes, **re-export / re-prepare both cores**.
 * **Existing `.env` files that still list `RECIPES_PR_NUMBERS="543 631 630"` keep working:** already-merged PRs are skipped as a no-op. Leave `RECIPES_PR_NUMBERS` empty on current `main`.
-* **Optional flags (left unset by default):** Muse Glimmer `GLIMMER_DRAFT_HEAD_QUANT=nvfp4` (`#805`) and `GLIMMER_DRAFT_BODY_QUANT=nvfp4` (`#807`) change only the draft model, so verified output stays lossless. Mistral 5 `NANO_DENSE_QUANT=mxfp8` (`#812`) quantizes BF16 dense projections and is **LOSSY**. Default exports leave all three unset.
-* **Optional non-lossless Nano modes** (`--gdp-quantization mxfp8`, untouched BF16 `lm_head`): `MODEL=nano FLARE_MODE=OPT2a` (MTP `k=3`) or `OPT3` (MTP `k=7`).
+* **Opt-in 100% lossless export flags (left unset by default):**
+  * **Nano `NANO_MOE_W2_COMPACT=e4m1` (`#746` + `flashinfer#786`):** 6-bit **bit-exact lossless** K-major `W2_T` with dynamic `clamped_relu2` sparsity skip (supersedes CSF). `auto`/`e3m1` are **lossy 5-bit** on Nano and intentionally rejected by `hyperflare-export.sh`.
+  * **Glimmer `GLIMMER_DRAFT_BODY_QUANT=nvfp4` (`#807`):** Draft-only NVFP4 conv quantization (`-28.3%` conv round, `-159 MB` VRAM on default `NVFP4-assistant`) and online MSE-NVFP4 for `GLIMMER_ASSISTANT_REPO=meta-models/Muse-Glimmer-1.5-30B-assistant` (higher DFlash-2 acceptance at 0 extra device weight bytes; verified target output stays 100% lossless).
+  * *(Note: `GLIMMER_DRAFT_HEAD_QUANT=nvfp4` (`#805`) only applies to FP8/BF16-`lm_head` checkpoints; default `satellitedown` / Meta NVFP4 already has a `W4A16_NVFP4` `lm_head`, so `#805` is redundant and rejected upstream.)*
+* **Strict Glimmer zero-KV-loss option:** `MODEL=glimmer GLIMMER_KV_DTYPE=bf16` (default is `fp8` for 1M context).
+* **Optional LOSSY Nano modes (not default):** `NANO_DENSE_QUANT=mxfp8` (`#812`), or `FLARE_MODE=OPT2a` (`k=3`) / `OPT3` (`k=7`, `--gdp-quantization mxfp8`).
 
 ### Speed A/B on this Spark
 
-This repo does **not** claim a new GB10 tok/s number. Measure on the Spark with `scripts/bench.sh` after the server is up. Source-hardware numbers for candidate knobs are listed below; they are not Spark measurements from this PR.
+This repo does **not** claim a new GB10 tok/s number. Measure on the Spark with `scripts/bench.sh` after the server is up, and run `$FLARE_ROOT/hyperflare/flare-cli/target/release/flare doctor` (`#1433`) to verify Linux Transparent Hugepages (THP) so 4 KB fragmentation doesn't cap GB10 memory bandwidth.
 
 ```bash
-# Baseline (current lossless defaults), after export + start:
-MODEL=nano    ./scripts/hyperflare-start.sh && MODEL=nano    ./scripts/bench.sh
-MODEL=glimmer ./scripts/hyperflare-start.sh && MODEL=glimmer ./scripts/bench.sh
+# 1. Rebuild + check host THP + re-export both cores on latest main:
+./scripts/hyperflare-build.sh
+"$HOME/dgx-spark-flare/hyperflare/flare-cli/target/release/flare" doctor
+MODEL=nano    ./scripts/hyperflare-export.sh && MODEL=nano    ./scripts/hyperflare-start.sh && MODEL=nano    ./scripts/bench.sh
+MODEL=glimmer ./scripts/hyperflare-export.sh && MODEL=glimmer ./scripts/hyperflare-start.sh && MODEL=glimmer ./scripts/bench.sh
 
-# Example A/B knobs (re-export when the knob is an export flag):
-MODEL=nano    MTP_DRAFT_TOKENS=7 ./scripts/hyperflare-start.sh && MODEL=nano ./scripts/bench.sh
-MODEL=glimmer GLIMMER_DRAFT_HEAD_QUANT=nvfp4 ./scripts/hyperflare-export.sh && MODEL=glimmer ./scripts/hyperflare-start.sh && MODEL=glimmer ./scripts/bench.sh
+# 2. Lossless A/B knobs (re-export when the knob is an export flag):
+# Nano bit-exact lossless compact-sparse MoE (#746/#786):
+MODEL=nano NANO_MOE_W2_COMPACT=e4m1 ./scripts/hyperflare-export.sh && MODEL=nano NANO_MOE_W2_COMPACT=e4m1 ./scripts/hyperflare-start.sh && MODEL=nano ./scripts/bench.sh
+# Nano MTP depth k=7 (export once at 7, A/B 3/5/7 at start with #810 adaptive widths):
+MODEL=nano MTP_DRAFT_TOKENS=7 ./scripts/hyperflare-export.sh && MODEL=nano MTP_DRAFT_TOKENS=7 ./scripts/hyperflare-start.sh && MODEL=nano ./scripts/bench.sh
+# Glimmer draft-body NVFP4 (#807) on current NVFP4 assistant:
+MODEL=glimmer GLIMMER_DRAFT_BODY_QUANT=nvfp4 ./scripts/hyperflare-export.sh && MODEL=glimmer GLIMMER_DRAFT_BODY_QUANT=nvfp4 ./scripts/hyperflare-start.sh && MODEL=glimmer ./scripts/bench.sh
+# Glimmer draft-body NVFP4 (#807) + higher-acceptance BF16 assistant (stored separately in assistant-bf16/):
+MODEL=glimmer GLIMMER_ASSISTANT_REPO=meta-models/Muse-Glimmer-1.5-30B-assistant ./scripts/download.sh
+MODEL=glimmer GLIMMER_ASSISTANT_REPO=meta-models/Muse-Glimmer-1.5-30B-assistant GLIMMER_DRAFT_BODY_QUANT=nvfp4 ./scripts/hyperflare-export.sh
+MODEL=glimmer GLIMMER_ASSISTANT_REPO=meta-models/Muse-Glimmer-1.5-30B-assistant GLIMMER_DRAFT_BODY_QUANT=nvfp4 ./scripts/hyperflare-start.sh && MODEL=glimmer ./scripts/bench.sh
 ```
 
 | Rank | Candidate | Lossless? | Source measurement (hardware) | Exact change |
 | :---: | :--- | :--- | :--- | :--- |
-| 1 | Rebuild + re-export current `main` (includes merged `#630`, `#832`, SM121 autotune pruning) | Yes | `#630`: conv snapshot **4.00×** / rollback **3.08×** at Nano TP1 `w=4` batch 1 (SM120 RTX PRO 6000). `#832`: Glimmer C=1 round **89.57 → 88.19 ms** TP1 (SM121 GB10). | `./scripts/hyperflare-build.sh` then re-export both models |
-| 2 | Nano MTP depth `3` / `5` / `7` | Yes (same target verify) | Repo default is `k=5`; `k=7` is documented as fastest on code. Isolated GB10 MTP-7 serving in recipes `#543` reported `40.69–51.87 tok/s` greedy C=1 on GB10 with a different export stack. | `MODEL=nano MTP_DRAFT_TOKENS=7 ./scripts/hyperflare-start.sh` (export at `7` first if the core was captured at `5`) |
-| 3 | Glimmer DFlash-2 drafts `11` vs `15` | Yes | Official Glimmer recipe max is 15; this repo defaults HyperFlare to 11. | `MODEL=glimmer GLIMMER_FLARE_DRAFT_TOKENS=15 ./scripts/hyperflare-export.sh` then start + bench |
-| 4 | Glimmer draft-head NVFP4 (`#805`) | Yes (draft only) | Isolated lm_head projection **3,136.5 → 1,802.0 µs** (`1.74×`) on **SM121 GB10**. Combined `#804+#805+#806+#807` C=1 prose **45.49 → 51.15 tok/s** on **2× GB10 TP2**, not a single-Spark isolated result. | `MODEL=glimmer GLIMMER_DRAFT_HEAD_QUANT=nvfp4 ./scripts/hyperflare-export.sh` |
-| 5 | Serve-time `FLARE_SERVE_MAX_CONCURRENCY=1`, `FLARE_MTP_ADAPTIVE_VERIFICATION=1`, `FLARE_SCHEDULER_POLICY=interactive` | Yes | Flare docs: concurrency is a load-time reduction within captured graphs; `interactive` uses a 50 ms TTFT target. No Spark A/B in this PR. | Set in `.env` or CLI, then `./scripts/hyperflare-start.sh` (no re-export) |
+| 1 | Rebuild + re-export `main` (default-on `#746`/`#786` persistent MoE, `flashinfer#847`/`#989`, `#630`, `#810`, `#788`, `#832`) + `flare doctor` (`#1433`) | **Yes (0-bit)** | `flashinfer#847`: **−7.0% to −14.5%** 40L GDP verify on **SM121 GB10**. `#832`: Glimmer C=1 round **89.57 → 88.19 ms** TP1 (**SM121 GB10**). `#788`: **~20%** faster Glimmer prefill (GB10 TP2). `#630`: conv rollback **3.08×** (SM120). `#746`/`#786`: default-on SM121 `PreparedMistral5RoutedLocal` + `PreparedMistral5Finish` (GB10 live A/B pending). | `./scripts/hyperflare-build.sh`, `flare doctor`, then re-export both models |
+| 2 | Nano `NANO_MOE_W2_COMPACT=e4m1` (`#746` + `flashinfer#786`) | **Yes (6-bit bit-exact)** | Dynamic `clamped_relu2` (~85% zero) sparse K-row skip on SM120/SM121 (`0.00000` KLD; GB10 TP1 A/B pending). `auto`/`e3m1` are lossy and blocked. | `MODEL=nano NANO_MOE_W2_COMPACT=e4m1 ./scripts/hyperflare-export.sh` |
+| 3 | Nano MTP depth `7` (`#810` adaptive `W=3`/`W=5`) | **Yes (exact verify)** | Default is `k=5`; exporting at `7` adds `(1,2,3,4,5,8)` resident widths so you can A/B `3`/`5`/`7` at start without re-exporting or wasted padding. | `MODEL=nano MTP_DRAFT_TOKENS=7 ./scripts/hyperflare-export.sh` |
+| 4 | Glimmer `GLIMMER_DRAFT_BODY_QUANT=nvfp4` (`#807`), optionally with BF16 `meta-models/Muse-Glimmer-1.5-30B-assistant` | **Yes (draft only)** | Isolated 10-conv round **533.8 → 382.7 µs** (**−28.3%**, **SM121 GB10**), −159 MB VRAM; BF16 assistant raises DFlash-2 acceptance (`All-6 E_t1 6.61 → 6.73`, `Prose 5.71 → 5.85`) at 0 extra device weight bytes. | `MODEL=glimmer GLIMMER_DRAFT_BODY_QUANT=nvfp4 ./scripts/hyperflare-export.sh` (add `GLIMMER_ASSISTANT_REPO=meta-models/Muse-Glimmer-1.5-30B-assistant` after downloading it) |
+| 5 | Glimmer DFlash-2 drafts `11` vs `15` & Serve-time knobs (`FLARE_SERVE_MAX_CONCURRENCY=1`, `FLARE_MTP_ADAPTIVE_VERIFICATION=1`, `FLARE_SCHEDULER_POLICY=interactive`) | **Yes** | Glimmer recipe max is 15 drafts (default 11). Serve-time knobs need no re-export (`interactive` uses a 50 ms TTFT target). | `GLIMMER_FLARE_DRAFT_TOKENS=15` (export) or serve-time env vars + `./scripts/hyperflare-start.sh` |
 
-Other documented knobs: `GLIMMER_DRAFT_BODY_QUANT=nvfp4` (`#807` isolated 10-conv round **533.8 → 382.7 µs** on SM121 GB10), `FLARE_LANGUAGE_MODEL_ONLY=1`, `FLARE_PREFILL_CHUNK_SIZE`, vLLM `MTP_TOKENS=5`, `VLLM_MAX_NUM_BATCHED_TOKENS=16384`, and `VLLM_NVFP4_GEMM_BACKEND=marlin` (NVIDIA forum Marlin A/B **42.6 → 50.0 tok/s** on GB10 with Nemotron-3-Nano NVFP4, not these checkpoints). Open / unqualified items such as recipes `#913` fused short-conv prefill and `#884` Nano DFlash2 are **not** wired in.
+Other documented knobs: `GLIMMER_KV_DTYPE=bf16` (strict zero-KV-loss), `GLIMMER_DRAFT_HEAD_QUANT=nvfp4` (`#805`, only for FP8/BF16-`lm_head` checkpoints — rejected on default `satellitedown` NVFP4), `FLARE_LANGUAGE_MODEL_ONLY=1`, `FLARE_PREFILL_CHUNK_SIZE`, vLLM `MTP_TOKENS=5`, `VLLM_MAX_NUM_BATCHED_TOKENS=16384`, and `VLLM_NVFP4_GEMM_BACKEND=marlin` (NVIDIA forum Marlin A/B **42.6 → 50.0 tok/s** on GB10 with Nemotron-3-Nano NVFP4, not these checkpoints). Open / unqualified upstream items such as recipes `#884` (Nano DFlash2-v12, +24.8% lossless on 2× GB10), `#913` (fused short-conv prefill), and `#626` (draft-only FP8 MTP KV) are **not** wired in yet.
 
 ---
 

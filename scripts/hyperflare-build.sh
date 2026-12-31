@@ -222,5 +222,6 @@ fi
 echo "[OK] Official upstream NVIDIA HyperFlare stack built under $FLARE_ROOT."
 echo "  flare binary: $FLARE_ROOT/hyperflare/flare-cli/target/release/flare"
 echo "  ignition CLI: $FLARE_ROOT/recipes/.venv/bin/ignition"
-echo "Next step: MODEL=nano ./scripts/hyperflare-export.sh  (and/or MODEL=glimmer ./scripts/hyperflare-export.sh)"
-echo "After updating recipes, re-export / re-prepare both cores so they pick up merged kernel changes (#630, #631, #832, and later main)."
+echo "Host check:  $FLARE_ROOT/hyperflare/flare-cli/target/release/flare doctor  (verifies Linux THP / mapped-host bandwidth, #1433)"
+echo "Next step:   MODEL=nano ./scripts/hyperflare-export.sh  (and/or MODEL=glimmer ./scripts/hyperflare-export.sh)"
+echo "After updating recipes, re-export / re-prepare both cores to pick up merged SM121 kernels (#746/#786, #847, #989, #630, #810, #788, #832)."

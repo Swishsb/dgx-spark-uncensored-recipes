@@ -6,14 +6,16 @@
 #   OPT1  (default): 100% lossless target (native MXFP4/MXFP8/BF16, MTP k=5 [3..7], NVFP4 draft head, auto BF12 lm_head)
 #   OPT2a          : 8-bit MXFP8 GDP + untouched BF16 lm_head, MTP k=3                         -> 52.5-54 tok/s
 #   OPT3           : 8-bit MXFP8 GDP + untouched BF16 lm_head, MTP k=7                         -> 54-62 tok/s (78 peak)
-# After updating recipes, re-export / re-prepare this Mistral 5 core to pick up merged kernel changes.
+# After updating recipes, re-export / re-prepare this Mistral 5 core to pick up merged kernel changes (#746/#786/#847/#989/#630/#810).
+# Optional 100% lossless flag: NANO_MOE_W2_COMPACT=e4m1 / --moe-w2-compact e4m1 (#746/#786, 6-bit bit-exact).
 # Optional LOSSY flag (not default): NANO_DENSE_QUANT=mxfp8 / --dense-quantization mxfp8 (#812).
 # Optional: FLARE_LANGUAGE_MODEL_ONLY=1, FLARE_PREFILL_CHUNK_SIZE=<tokens>.
 #
 # For MODEL=glimmer (GLIMMER_KV_DTYPE=fp8|bf16):
 #   Official #588 muse_glimmer recipe: QAT ModelOpt NVFP4 + 50L Vision + 5-layer DFlash-2 (default 11 drafts, max 15)
-#   Optional draft-only flags (not default; verified output stays lossless):
-#     GLIMMER_DRAFT_HEAD_QUANT=nvfp4 (#805), GLIMMER_DRAFT_BODY_QUANT=nvfp4 (#807)
+#   Optional draft-only flag (not default; verified output stays lossless):
+#     GLIMMER_DRAFT_BODY_QUANT=nvfp4 (#807, works with NVFP4-assistant or BF16 meta-models/Muse-Glimmer-1.5-30B-assistant)
+#   Note: GLIMMER_DRAFT_HEAD_QUANT=nvfp4 (#805) is only for FP8/BF16-lm_head checkpoints (satellitedown/Meta NVFP4 lm_head is already W4A16_NVFP4).
 set -euo pipefail
 
 # shellcheck source=common.sh
@@ -46,6 +48,19 @@ if [[ -n "$FLARE_PREFILL_CHUNK_SIZE" ]]; then
     exit 1
   fi
 fi
+
+case "$NANO_MOE_W2_COMPACT" in
+  ""|e4m1) ;;
+  auto|e3m1)
+    echo "ERROR: NANO_MOE_W2_COMPACT='$NANO_MOE_W2_COMPACT' is LOSSY 5-bit on Nano (auto selects e3m1 on all 29 Nano MoE layers)." >&2
+    echo "       Use NANO_MOE_W2_COMPACT=e4m1 for 6-bit bit-exact lossless compact-sparse MoE (#746/#786)." >&2
+    exit 1
+    ;;
+  *)
+    echo "ERROR: Unknown NANO_MOE_W2_COMPACT='$NANO_MOE_W2_COMPACT' (expected empty or e4m1)." >&2
+    exit 1
+    ;;
+esac
 
 case "$NANO_DENSE_QUANT" in
   ""|mxfp8) ;;
@@ -141,9 +156,9 @@ if [[ "$MODEL" == "nano" ]]; then
       ;;
   esac
 
-  # Probe installed mistral5 recipe CLI flags for forward-compatible lossless speedups (#552, #638).
+  # Probe installed mistral5 recipe CLI flags for forward-compatible lossless speedups (#552, #638, #746).
   NANO_HELP=""
-  if [[ "$FLARE_LM_HEAD_QUANT" != "off" || "$FLARE_EXPERT_SCALE_COMPRESSION" != "off" ]]; then
+  if [[ "$FLARE_LM_HEAD_QUANT" != "off" || "$FLARE_EXPERT_SCALE_COMPRESSION" != "off" || -n "$NANO_MOE_W2_COMPACT" ]]; then
     NANO_HELP="$("$IGNITION_BIN" export nemochonk-nano --help 2>&1 || true)"
   fi
 
@@ -170,7 +185,12 @@ if [[ "$MODEL" == "nano" ]]; then
 
   SCALE_COMP_FLAG=()
   SCALE_COMP_LABEL="native"
-  if [[ "$FLARE_EXPERT_SCALE_COMPRESSION" == "auto" ]]; then
+  W2_COMPACT_FLAG=()
+  if [[ -n "$NANO_MOE_W2_COMPACT" ]]; then
+    _require_export_flag "$NANO_HELP" "--moe-w2-compact" "NANO_MOE_W2_COMPACT"
+    W2_COMPACT_FLAG=(--moe-w2-compact "$NANO_MOE_W2_COMPACT")
+    SCALE_COMP_LABEL="w2-compact-${NANO_MOE_W2_COMPACT} (bit-exact lossless)"
+  elif [[ "$FLARE_EXPERT_SCALE_COMPRESSION" == "auto" ]]; then
     if printf '%s\n' "$NANO_HELP" | grep -q -- "--expert-scale-compression"; then
       SCALE_COMP_FLAG=(--expert-scale-compression csf)
       SCALE_COMP_LABEL="csf (lossless)"
@@ -226,6 +246,9 @@ if [[ "$MODEL" == "nano" ]]; then
   if (( ${#SCALE_COMP_FLAG[@]} > 0 )); then
     EXPORT_ARGS+=("${SCALE_COMP_FLAG[@]}")
   fi
+  if (( ${#W2_COMPACT_FLAG[@]} > 0 )); then
+    EXPORT_ARGS+=("${W2_COMPACT_FLAG[@]}")
+  fi
   if [[ "$NANO_DENSE_QUANT" == "mxfp8" ]]; then
     if [[ -z "$NANO_HELP" ]]; then
       NANO_HELP="$("$IGNITION_BIN" export nemochonk-nano --help 2>&1 || true)"
@@ -262,21 +285,40 @@ elif [[ "$MODEL" == "glimmer" ]]; then
   DRAFT_TOKENS="${MTP_DRAFT_TOKENS:-$GLIMMER_FLARE_DRAFT_TOKENS}"
 
   if (( DRAFT_TOKENS > 0 )); then
-    if [[ ! -s "$GLIMMER_MODEL_DIR/assistant/config.json" || ! -s "$GLIMMER_MODEL_DIR/assistant/model.safetensors" ]]; then
-      echo "ERROR: DFlash-2 assistant not found in $GLIMMER_MODEL_DIR/assistant. Run MODEL=glimmer ./scripts/download.sh first." >&2
+    if [[ ! -s "$GLIMMER_ASSISTANT_DIR/config.json" || ! -s "$GLIMMER_ASSISTANT_DIR/model.safetensors" ]]; then
+      echo "ERROR: DFlash-2 assistant not found in $GLIMMER_ASSISTANT_DIR. Run MODEL=glimmer ./scripts/download.sh first." >&2
       exit 1
     fi
   fi
 
-  # Clean symlinked staging dir (includes co-located assistant/ for DFlash-2, excludes oblique-ablation.safetensors).
+  if [[ "$GLIMMER_DRAFT_HEAD_QUANT" == "nvfp4" ]]; then
+    LM_HEAD_ALGO="$(python3 -c '
+import json, sys
+cfg = json.load(open(sys.argv[1]))
+ql = (cfg.get("quantization_config") or {}).get("quantized_layers") or {}
+entry = ql.get("lm_head") or {}
+print(entry.get("quant_algo") or "")
+' "$GLIMMER_MODEL_DIR/config.json" 2>/dev/null || true)"
+    if [[ "$LM_HEAD_ALGO" == "W4A16_NVFP4" ]]; then
+      echo "ERROR: GLIMMER_DRAFT_HEAD_QUANT=nvfp4 (#805) is redundant and rejected by upstream hyperflare-recipes when the checkpoint lm_head is already W4A16_NVFP4 (such as satellitedown/Muse-Glimmer-1.5-30B-NVFP4-Abliterated)." >&2
+      echo "       Use GLIMMER_DRAFT_BODY_QUANT=nvfp4 (#807) instead, or reserve GLIMMER_DRAFT_HEAD_QUANT=nvfp4 for FP8/BF16-lm_head checkpoints." >&2
+      exit 1
+    fi
+  fi
+
+  # Clean symlinked staging dir (links selected GLIMMER_ASSISTANT_DIR as assistant/, excludes oblique-ablation.safetensors).
   STAGE_DIR="$FLARE_ROOT/model-stage-glimmer"
   rm -rf "$STAGE_DIR"
   mkdir -p "$STAGE_DIR"
   for item in "$GLIMMER_MODEL_DIR"/*; do
     base="$(basename "$item")"
     [[ "$base" == "oblique-ablation.safetensors" ]] && continue
+    [[ "$base" == "assistant" || "$base" == assistant-* ]] && continue
     ln -s "$item" "$STAGE_DIR/$base"
   done
+  if (( DRAFT_TOKENS > 0 )); then
+    ln -s "$GLIMMER_ASSISTANT_DIR" "$STAGE_DIR/assistant"
+  fi
 
   PREFILL_CHUNK="${FLARE_PREFILL_CHUNK_SIZE:-2048}"
   EXPORT_ARGS=(
@@ -315,7 +357,7 @@ elif [[ "$MODEL" == "glimmer" ]]; then
 
   RECORD_KEY="$(_flare_core_record_key_for glimmer)"
   RECORDED_DRAFT_TOKENS="$DRAFT_TOKENS"
-  echo "=== Exporting HyperFlare core (MODEL=glimmer, KV=$GLIMMER_KV_DTYPE, DFlash-2 drafts=$DRAFT_TOKENS, draft_head=${GLIMMER_DRAFT_HEAD_QUANT:-checkpoint}, draft_body=${GLIMMER_DRAFT_BODY_QUANT:-checkpoint}, prefill_chunk=$PREFILL_CHUNK, text_only=$FLARE_LANGUAGE_MODEL_ONLY, Vision=$([[ "$FLARE_LANGUAGE_MODEL_ONLY" == "1" ]] && echo off || echo 50L), autotune=$FLARE_AUTOTUNE_EFFORT) ==="
+  echo "=== Exporting HyperFlare core (MODEL=glimmer, KV=$GLIMMER_KV_DTYPE, DFlash-2 drafts=$DRAFT_TOKENS, assistant=$(basename "$GLIMMER_ASSISTANT_DIR"), draft_head=${GLIMMER_DRAFT_HEAD_QUANT:-checkpoint}, draft_body=${GLIMMER_DRAFT_BODY_QUANT:-checkpoint}, prefill_chunk=$PREFILL_CHUNK, text_only=$FLARE_LANGUAGE_MODEL_ONLY, Vision=$([[ "$FLARE_LANGUAGE_MODEL_ONLY" == "1" ]] && echo off || echo 50L), autotune=$FLARE_AUTOTUNE_EFFORT) ==="
 fi
 
 if [[ "$FLARE_LOCK_GPU_CLOCKS" == "1" ]]; then

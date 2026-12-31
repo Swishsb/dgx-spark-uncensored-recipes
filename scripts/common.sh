@@ -71,6 +71,14 @@ GLIMMER_HF_REVISION="${GLIMMER_HF_REVISION:-}"
 GLIMMER_ASSISTANT_REPO="${GLIMMER_ASSISTANT_REPO:-meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant}"
 GLIMMER_ASSISTANT_REVISION="${GLIMMER_ASSISTANT_REVISION:-}"
 GLIMMER_MODEL_DIR="$(_abs_path "${GLIMMER_MODEL_DIR:-$HOME/models/muse-glimmer-1.5-nvfp4-abliterated}")"
+if [[ -n "${GLIMMER_ASSISTANT_DIR:-}" ]]; then
+  GLIMMER_ASSISTANT_DIR="$(_abs_path "$GLIMMER_ASSISTANT_DIR")"
+elif [[ "$GLIMMER_ASSISTANT_REPO" == "meta-models/Muse-Glimmer-1.5-30B-assistant" ]]; then
+  # Keep the optional BF16 assistant (#807) separate from the NVFP4 assistant so stale index/quant files never mix.
+  GLIMMER_ASSISTANT_DIR="${GLIMMER_MODEL_DIR}/assistant-bf16"
+else
+  GLIMMER_ASSISTANT_DIR="${GLIMMER_MODEL_DIR}/assistant"
+fi
 GLIMMER_SERVED_NAME="${GLIMMER_SERVED_NAME:-muse-glimmer-1.5}"
 
 # Resolve active model variables (for single-model scripts)
@@ -167,9 +175,14 @@ GLIMMER_FLARE_DRAFT_TOKENS="${GLIMMER_FLARE_DRAFT_TOKENS:-11}"
 FLARE_PREFILL_CHUNK_SIZE="${FLARE_PREFILL_CHUNK_SIZE:-}"
 # 1 = export with --language-model-only (omit vision weights/graphs). Requires re-export.
 FLARE_LANGUAGE_MODEL_ONLY="${FLARE_LANGUAGE_MODEL_ONLY:-0}"
+# Nano only: empty = default CSF/native MoE. e4m1 = 6-bit bit-exact lossless compact-sparse W2_T (#746/#786).
+# (auto / e3m1 are LOSSY 5-bit on Nano and rejected by hyperflare-export.sh.)
+NANO_MOE_W2_COMPACT="${NANO_MOE_W2_COMPACT:-}"
 # Nano only: empty = checkpoint dense precision. mxfp8 is LOSSY (#812).
 NANO_DENSE_QUANT="${NANO_DENSE_QUANT:-}"
-# Glimmer only: empty = checkpoint draft precision. nvfp4/mxfp8 change the draft model only.
+# Glimmer only: empty = checkpoint draft precision.
+# GLIMMER_DRAFT_BODY_QUANT=nvfp4 (#807) changes only the DFlash-2 draft model (works on NVFP4 or BF16 assistant).
+# GLIMMER_DRAFT_HEAD_QUANT=nvfp4 (#805) is only for FP8/BF16-lm_head checkpoints (redundant on satellitedown/Meta NVFP4).
 GLIMMER_DRAFT_HEAD_QUANT="${GLIMMER_DRAFT_HEAD_QUANT:-}"
 GLIMMER_DRAFT_BODY_QUANT="${GLIMMER_DRAFT_BODY_QUANT:-}"
 # Serve-time load reduction. Empty = omit --max-concurrency (engine default).
@@ -186,11 +199,19 @@ _flare_core_record_key_for() {
   local key=""
   if [[ "$model" == "nano" ]]; then
     key="nano-${FLARE_MODE}"
+    if [[ -n "$NANO_MOE_W2_COMPACT" ]]; then
+      key="${key}-w2-${NANO_MOE_W2_COMPACT}"
+    fi
     if [[ -n "$NANO_DENSE_QUANT" ]]; then
       key="${key}-dense-${NANO_DENSE_QUANT}"
     fi
   elif [[ "$model" == "glimmer" ]]; then
     key="glimmer-${GLIMMER_KV_DTYPE}"
+    if [[ "$GLIMMER_ASSISTANT_REPO" == "meta-models/Muse-Glimmer-1.5-30B-assistant" ]]; then
+      key="${key}-asst-bf16"
+    elif [[ "$GLIMMER_ASSISTANT_DIR" != "${GLIMMER_MODEL_DIR}/assistant" ]]; then
+      key="${key}-asst-custom"
+    fi
     if [[ -n "$GLIMMER_DRAFT_HEAD_QUANT" ]]; then
       key="${key}-dhead-${GLIMMER_DRAFT_HEAD_QUANT}"
     fi

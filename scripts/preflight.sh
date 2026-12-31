@@ -180,6 +180,24 @@ if command -v systemctl >/dev/null 2>&1; then
   fi
 fi
 
+# Check Linux Transparent Hugepages (THP) for HyperFlare mapped-host serving (NVIDIA/hyperflare-inference#1433).
+if [[ -r /sys/kernel/mm/transparent_hugepage/enabled && -r /sys/kernel/mm/transparent_hugepage/defrag ]]; then
+  THP_ENABLED="$(sed -nE 's/.*\[([^]]+)\].*/\1/p' /sys/kernel/mm/transparent_hugepage/enabled | head -n1)"
+  THP_DEFRAG="$(sed -nE 's/.*\[([^]]+)\].*/\1/p' /sys/kernel/mm/transparent_hugepage/defrag | head -n1)"
+  if [[ "$THP_ENABLED" == "never" ]]; then
+    warn "Transparent hugepages disabled (enabled=never, defrag=${THP_DEFRAG:-unknown}); 4 KB page fragmentation can cut GB10 memory bandwidth. Run 'flare doctor' for /etc/tmpfiles.d/flare-thp.conf remediation (enabled=madvise, defrag=never)."
+  elif [[ "$THP_DEFRAG" == "always" ]] || { [[ "$THP_ENABLED" == "madvise" ]] && [[ "$THP_DEFRAG" == "madvise" || "$THP_DEFRAG" == "defer+madvise" ]]; }; then
+    warn "Transparent hugepages enabled=${THP_ENABLED:-unknown}, defrag=${THP_DEFRAG:-unknown} can block parallel non-blocking MappedHost pre-faulting. Run 'flare doctor' for remediation (enabled=madvise, defrag=never)."
+  else
+    ok "Transparent hugepages: enabled=${THP_ENABLED:-unknown}, defrag=${THP_DEFRAG:-unknown}"
+  fi
+fi
+
+FLARE_BIN_CHECK="${FLARE_BIN:-$FLARE_ROOT/hyperflare/flare-cli/target/release/flare}"
+if [[ -x "$FLARE_BIN_CHECK" ]]; then
+  ok "HyperFlare binary built: ${FLARE_BIN_CHECK} (run '${FLARE_BIN_CHECK} doctor' for full THP/host preflight)"
+fi
+
 echo "=== Summary: ${FAIL} failure(s), ${WARN} warning(s) ==="
 if (( FAIL > 0 )); then
   exit 1
