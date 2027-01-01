@@ -12,19 +12,15 @@ if [[ "$MODEL" == "all" ]]; then
 fi
 
 BASE_URL="http://${PROBE_HOST}:${PORT}"
-AUTH_HEADER=()
-if [[ -n "$API_KEY" ]]; then
-  AUTH_HEADER=(-H "Authorization: Bearer ${API_KEY}")
-fi
 
 echo "=== 1. Endpoint & Model List (expecting: $SERVED_MODEL_NAME) ==="
-if curl -fsS --max-time 15 ${AUTH_HEADER[@]+"${AUTH_HEADER[@]}"} "${BASE_URL}/health" >/dev/null 2>&1; then
+if _curl_with_auth -fsS --max-time 15 "${BASE_URL}/health" >/dev/null 2>&1; then
   echo "[OK] /health returned 200"
 else
   echo "[INFO] /health not exposed on this engine (checking /v1/models directly)"
 fi
 
-MODELS_JSON="$(curl -fsS --max-time 15 ${AUTH_HEADER[@]+"${AUTH_HEADER[@]}"} "${BASE_URL}/v1/models")"
+MODELS_JSON="$(_curl_with_auth -fsS --max-time 15 "${BASE_URL}/v1/models")"
 python3 -c '
 import json, sys
 expected = sys.argv[1]
@@ -53,11 +49,11 @@ else:
 print(json.dumps(body))
 ' "$SERVED_MODEL_NAME" "$MODEL")"
 
-T0="$(python3 -c 'import time; print(time.time())')"
-RESP_JSON="$(curl -fsS --max-time 300 ${AUTH_HEADER[@]+"${AUTH_HEADER[@]}"} "${BASE_URL}/v1/chat/completions" \
+T0="$(python3 -c 'import time; print(time.monotonic())')"
+RESP_JSON="$(_curl_with_auth -fsS --max-time 300 "${BASE_URL}/v1/chat/completions" \
   -H 'Content-Type: application/json' \
   -d "$CHAT_PAYLOAD")"
-T1="$(python3 -c 'import time; print(time.time())')"
+T1="$(python3 -c 'import time; print(time.monotonic())')"
 
 python3 -c '
 import json, sys
@@ -69,15 +65,15 @@ if not choices:
 choice = choices[0]
 msg = choice.get("message") or {}
 usage = r.get("usage") or {}
-comp_toks = usage.get("completion_tokens") or 0
+comp_toks = usage.get("completion_tokens")
 dt = max(t1 - t0, 1e-6)
-tps = comp_toks / dt
 reasoning = msg.get("reasoning") or msg.get("reasoning_content") or ""
 content = msg.get("content") or ""
 finish_reason = choice.get("finish_reason")
 
-if not isinstance(comp_toks, int) or comp_toks <= 0:
+if type(comp_toks) is not int or comp_toks <= 0:
     raise SystemExit(f"ERROR: Invalid completion_tokens={comp_toks!r} in usage={usage}")
+tps = comp_toks / dt
 if finish_reason != "stop":
     raise SystemExit(f"ERROR: Expected finish_reason=\"stop\", got {finish_reason!r}")
 if not isinstance(content, str) or not content.strip():
@@ -120,7 +116,7 @@ else:
 print(json.dumps(body))
 ' "$SERVED_MODEL_NAME" "$MODEL")"
 
-TOOL_JSON="$(curl -fsS --max-time 300 ${AUTH_HEADER[@]+"${AUTH_HEADER[@]}"} "${BASE_URL}/v1/chat/completions" \
+TOOL_JSON="$(_curl_with_auth -fsS --max-time 300 "${BASE_URL}/v1/chat/completions" \
   -H 'Content-Type: application/json' \
   -d "$TOOL_PAYLOAD")"
 

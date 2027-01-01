@@ -69,7 +69,7 @@ curl -fsSL -o "$TMP_DIR/$CHECKSUMS" "${BASE_URL}/${CHECKSUMS}"
 echo "Verifying SHA-256 checksum..."
 (
   cd "$TMP_DIR"
-  EXPECTED_LINE="$(grep -E "[[:space:]]${TARBALL}$" "$CHECKSUMS" | head -n 1 || true)"
+  EXPECTED_LINE="$(awk -v f="$TARBALL" '$2 == f || $2 == ("*" f) { print $0; exit }' "$CHECKSUMS")"
   if [[ -z "$EXPECTED_LINE" ]]; then
     echo "ERROR: Could not find ${TARBALL} entry in ${CHECKSUMS}." >&2
     exit 1

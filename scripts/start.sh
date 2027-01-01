@@ -14,11 +14,66 @@ fi
 # Enforce mutual exclusion with all other GPU engines on shared 128 GB unified memory.
 _assert_no_other_engines vllm
 
+# Validate all vLLM/Docker configuration BEFORE pulling images or stopping any running container.
+case "$PULL_IMAGE" in
+  0|1) ;;
+  *)
+    echo "ERROR: Invalid PULL_IMAGE='$PULL_IMAGE' (expected 0 or 1)." >&2
+    exit 1
+    ;;
+esac
+case "$TEXT_ONLY" in
+  0|1) ;;
+  *)
+    echo "ERROR: Invalid TEXT_ONLY='$TEXT_ONLY' (expected 0 or 1)." >&2
+    exit 1
+    ;;
+esac
+DOCKER_GPU_ARGS=()
+case "$DOCKER_GPU_MODE" in
+  cdi)
+    DOCKER_GPU_ARGS=(--device=nvidia.com/gpu=all)
+    ;;
+  gpus)
+    DOCKER_GPU_ARGS=(--gpus all)
+    ;;
+  auto)
+    if (command -v nvidia-ctk >/dev/null 2>&1 && nvidia-ctk cdi list 2>/dev/null | grep -q "nvidia.com/gpu=all") || [[ -f /etc/cdi/nvidia.yaml || -f /var/run/cdi/nvidia.yaml ]]; then
+      DOCKER_GPU_ARGS=(--device=nvidia.com/gpu=all)
+    else
+      DOCKER_GPU_ARGS=(--gpus all)
+    fi
+    ;;
+  *)
+    echo "ERROR: Unknown DOCKER_GPU_MODE='$DOCKER_GPU_MODE' (expected auto, cdi, or gpus)." >&2
+    exit 1
+    ;;
+esac
+if [[ -n "$VLLM_LINEAR_BACKEND" ]]; then
+  case "$VLLM_LINEAR_BACKEND" in
+    auto|marlin|humming|cutlass|flashinfer_cutlass|flashinfer_cutedsl|flashinfer_b12x|b12x) ;;
+    *)
+      echo "ERROR: Unknown VLLM_LINEAR_BACKEND='$VLLM_LINEAR_BACKEND' (expected auto, marlin, humming, cutlass, flashinfer_cutlass, flashinfer_cutedsl, flashinfer_b12x, or b12x)." >&2
+      exit 1
+      ;;
+  esac
+fi
+if [[ -n "$VLLM_MAX_NUM_BATCHED_TOKENS" ]]; then
+  if ! _uint_in_range "$VLLM_MAX_NUM_BATCHED_TOKENS" 1 1048576; then
+    echo "ERROR: Invalid VLLM_MAX_NUM_BATCHED_TOKENS='$VLLM_MAX_NUM_BATCHED_TOKENS' (expected canonical integer 1..1048576)." >&2
+    exit 1
+  fi
+fi
+
 VLLM_ARGS=()
 DOCKER_VOLUME_ARGS=(-v "$MODEL_DIR":/model:ro)
 SUMMARY_CFG=""
 
 if [[ "$MODEL" == "nano" ]]; then
+  if ! _uint_in_range "$MTP_TOKENS" 0 15; then
+    echo "ERROR: Invalid MTP_TOKENS='$MTP_TOKENS' (expected canonical integer 0..15)." >&2
+    exit 1
+  fi
   if [[ ! -f "$NANO_MODEL_DIR/params.json" || ! -f "$NANO_MODEL_DIR/tekken.json" ]]; then
     echo "ERROR: Mistral 5 Nano checkpoint not found in $NANO_MODEL_DIR." >&2
     echo "Run: MODEL=nano ./scripts/download.sh" >&2
@@ -46,15 +101,19 @@ if [[ "$MODEL" == "nano" ]]; then
     VLLM_ARGS+=(--language-model-only)
   fi
   if [[ -n "$VLLM_MAX_NUM_BATCHED_TOKENS" ]]; then
-    if [[ ! "$VLLM_MAX_NUM_BATCHED_TOKENS" =~ ^[0-9]+$ ]] || (( VLLM_MAX_NUM_BATCHED_TOKENS < 1 )); then
-      echo "ERROR: Invalid VLLM_MAX_NUM_BATCHED_TOKENS='$VLLM_MAX_NUM_BATCHED_TOKENS' (expected integer >= 1)." >&2
-      exit 1
-    fi
     VLLM_ARGS+=(--max-num-batched-tokens "$VLLM_MAX_NUM_BATCHED_TOKENS")
   fi
   SUMMARY_CFG="ctx=$MAX_MODEL_LEN, GMU=$GPU_MEMORY_UTILIZATION, MTP=$MTP_TOKENS, TEXT_ONLY=$TEXT_ONLY, batched=${VLLM_MAX_NUM_BATCHED_TOKENS:-default}"
 
 elif [[ "$MODEL" == "glimmer" ]]; then
+  if ! _uint_in_range "$GLIMMER_DFLASH_TOKENS" 0 31; then
+    echo "ERROR: Invalid GLIMMER_DFLASH_TOKENS='$GLIMMER_DFLASH_TOKENS' (expected canonical integer 0..31)." >&2
+    exit 1
+  fi
+  if ! _uint_in_range "$GLIMMER_MAX_NUM_SEQS" 1 4096; then
+    echo "ERROR: Invalid GLIMMER_MAX_NUM_SEQS='$GLIMMER_MAX_NUM_SEQS' (expected canonical integer 1..4096)." >&2
+    exit 1
+  fi
   if [[ ! -f "$GLIMMER_MODEL_DIR/config.json" || ! -f "$GLIMMER_MODEL_DIR/model.safetensors.index.json" ]]; then
     echo "ERROR: Muse Glimmer 1.5 checkpoint not found in $GLIMMER_MODEL_DIR." >&2
     echo "Run: MODEL=glimmer ./scripts/download.sh" >&2
@@ -90,13 +149,13 @@ elif [[ "$MODEL" == "glimmer" ]]; then
     VLLM_ARGS+=(--language-model-only)
   fi
   if [[ -n "$VLLM_MAX_NUM_BATCHED_TOKENS" ]]; then
-    if [[ ! "$VLLM_MAX_NUM_BATCHED_TOKENS" =~ ^[0-9]+$ ]] || (( VLLM_MAX_NUM_BATCHED_TOKENS < 1 )); then
-      echo "ERROR: Invalid VLLM_MAX_NUM_BATCHED_TOKENS='$VLLM_MAX_NUM_BATCHED_TOKENS' (expected integer >= 1)." >&2
-      exit 1
-    fi
     VLLM_ARGS+=(--max-num-batched-tokens "$VLLM_MAX_NUM_BATCHED_TOKENS")
   fi
   SUMMARY_CFG="ctx=$GLIMMER_MAX_MODEL_LEN, GMU=$GLIMMER_GPU_MEMORY_UTILIZATION, DFlash2=$GLIMMER_DFLASH_TOKENS, TEXT_ONLY=$TEXT_ONLY, batched=${VLLM_MAX_NUM_BATCHED_TOKENS:-default}"
+fi
+if [[ -n "$VLLM_LINEAR_BACKEND" ]]; then
+  VLLM_ARGS+=(--linear-backend "$VLLM_LINEAR_BACKEND")
+  SUMMARY_CFG="${SUMMARY_CFG}, linear_backend=${VLLM_LINEAR_BACKEND}"
 fi
 
 if [[ "$PULL_IMAGE" == "1" ]]; then
@@ -123,42 +182,10 @@ if [[ "${FORCE:-0}" != "1" ]] && command -v nvidia-smi >/dev/null 2>&1; then
   fi
 fi
 
-# Resolve Docker GPU attachment flags (CDI preferred on auto when available)
-DOCKER_GPU_ARGS=()
-case "$DOCKER_GPU_MODE" in
-  cdi)
-    DOCKER_GPU_ARGS=(--device=nvidia.com/gpu=all)
-    ;;
-  gpus)
-    DOCKER_GPU_ARGS=(--gpus all)
-    ;;
-  auto)
-    if (command -v nvidia-ctk >/dev/null 2>&1 && nvidia-ctk cdi list 2>/dev/null | grep -q "nvidia.com/gpu=all") || [[ -f /etc/cdi/nvidia.yaml || -f /var/run/cdi/nvidia.yaml ]]; then
-      DOCKER_GPU_ARGS=(--device=nvidia.com/gpu=all)
-    else
-      DOCKER_GPU_ARGS=(--gpus all)
-    fi
-    ;;
-  *)
-    echo "ERROR: Unknown DOCKER_GPU_MODE='$DOCKER_GPU_MODE' (expected auto, cdi, or gpus)." >&2
-    exit 1
-    ;;
-esac
-
 DOCKER_ENV_ARGS=(-e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True)
 if [[ -n "$API_KEY" ]]; then
-  DOCKER_ENV_ARGS+=(-e "VLLM_API_KEY=${API_KEY}")
-fi
-if [[ -n "$VLLM_LINEAR_BACKEND" ]]; then
-  case "$VLLM_LINEAR_BACKEND" in
-    auto|marlin|humming|cutlass|flashinfer_cutlass|flashinfer_cutedsl|flashinfer_b12x|b12x) ;;
-    *)
-      echo "ERROR: Unknown VLLM_LINEAR_BACKEND='$VLLM_LINEAR_BACKEND' (expected auto, marlin, humming, cutlass, flashinfer_cutlass, flashinfer_cutedsl, flashinfer_b12x, or b12x)." >&2
-      exit 1
-      ;;
-  esac
-  VLLM_ARGS+=(--linear-backend "$VLLM_LINEAR_BACKEND")
-  SUMMARY_CFG="${SUMMARY_CFG}, linear_backend=${VLLM_LINEAR_BACKEND}"
+  # Pass variable name only so Docker inherits VLLM_API_KEY from environment without exposing API_KEY in argv.
+  DOCKER_ENV_ARGS+=(-e VLLM_API_KEY)
 fi
 
 echo "Starting $CONTAINER_NAME ($IMAGE)..."
@@ -166,7 +193,7 @@ echo "  Model:   $MODEL ($MODEL_DIR -> $SERVED_MODEL_NAME)"
 echo "  Listen:  http://${HOST}:${PORT}/v1"
 echo "  Config:  $SUMMARY_CFG (gpu=${DOCKER_GPU_ARGS[*]}, restart=$DOCKER_RESTART_POLICY)"
 
-docker run -d \
+VLLM_API_KEY="$API_KEY" docker run -d \
   --name "$CONTAINER_NAME" \
   --restart "$DOCKER_RESTART_POLICY" \
   "${DOCKER_GPU_ARGS[@]}" \

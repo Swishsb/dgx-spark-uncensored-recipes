@@ -70,15 +70,41 @@ _validate_served_model_name "$SERVED_MODEL_NAME" "SERVED_MODEL_NAME"
 _validate_api_key "$API_KEY"
 _validate_memory_limit "$FLARE_MEMORY_LIMIT"
 _validate_kv_cache_extend "$FLARE_KV_CACHE_EXTEND"
+_validate_kv_cache_limit "$FLARE_KV_CACHE_LIMIT"
 _validate_prefix_cache_memory "$FLARE_PREFIX_CACHE_MEMORY"
+_validate_prefix_cache_disk "$FLARE_PREFIX_CACHE_DISK"
+_validate_prefix_cache_disk_limit "$FLARE_PREFIX_CACHE_DISK_LIMIT"
+_validate_drain_on_shutdown "$FLARE_PREFIX_CACHE_DRAIN_ON_SHUTDOWN"
+_validate_max_age "$FLARE_PREFIX_CACHE_MAX_AGE"
+_validate_sleep_on_idle "$FLARE_SLEEP_ON_IDLE"
+WAKE_ON_REQ_NORM="$(_validate_wake_on_request "$FLARE_WAKE_ON_REQUEST")"
+case "$FLARE_ADVERTISE" in
+  0|1) ;;
+  *)
+    echo "ERROR: Invalid FLARE_ADVERTISE='$FLARE_ADVERTISE' (expected 0 or 1)." >&2
+    exit 1
+    ;;
+esac
+case "$SPARK_MALLOC_TRIM" in
+  0|1) ;;
+  *)
+    echo "ERROR: Invalid SPARK_MALLOC_TRIM='$SPARK_MALLOC_TRIM' (expected 0 or 1)." >&2
+    exit 1
+    ;;
+esac
 _parse_and_validate_extra_flare_args "${EXTRA_FLARE_ARGS:-}" "$FLARE_LOSSLESS_KV_COMPRESSION"
 
+HAS_DISK_OFFLOAD=0
+if [[ -n "$FLARE_PREFIX_CACHE_DISK_ABS" ]] && [[ -z "$FLARE_PREFIX_CACHE_DISK_LIMIT_BYTES" || "$FLARE_PREFIX_CACHE_DISK_LIMIT_BYTES" != "0" ]]; then
+  HAS_DISK_OFFLOAD=1
+fi
 if [[ "$FLARE_LOSSLESS_KV_COMPRESSION" == "cpu" || "$FLARE_LOSSLESS_KV_COMPRESSION" == "gpu" ]]; then
-  if (( EXTRA_HAS_POSITIVE_OFFLOAD != 1 )) && [[ "$FLARE_PREFIX_CACHE_MEMORY_BYTES" == "0" ]]; then
-    echo "ERROR: FLARE_LOSSLESS_KV_COMPRESSION=${FLARE_LOSSLESS_KV_COMPRESSION} requires a positive prefix-cache offload tier (e.g. FLARE_PREFIX_CACHE_MEMORY=8G, or --prefix-cache-disk with non-zero limit / --prefix-cache-pool in EXTRA_FLARE_ARGS)." >&2
+  if (( EXTRA_HAS_POSITIVE_OFFLOAD != 1 && HAS_DISK_OFFLOAD != 1 )) && [[ "$FLARE_PREFIX_CACHE_MEMORY_BYTES" == "0" ]]; then
+    echo "ERROR: FLARE_LOSSLESS_KV_COMPRESSION=${FLARE_LOSSLESS_KV_COMPRESSION} requires a positive prefix-cache offload tier (e.g. FLARE_PREFIX_CACHE_MEMORY=8G, FLARE_PREFIX_CACHE_DISK=<nvme-dir>, or --prefix-cache-disk/--prefix-cache-pool in EXTRA_FLARE_ARGS)." >&2
     exit 1
   fi
 fi
+_warn_if_gb10_uncompressed_prefix_ram
 
 PIN_CPUS="$(_resolve_cpu_affinity)"
 
@@ -156,6 +182,9 @@ RECORDED_CONC=""
 if [[ -n "$MODE_CONC_RECORD" && -f "$MODE_CONC_RECORD" ]]; then
   RECORDED_CONC="$(head -n 1 "$MODE_CONC_RECORD" | tr -d '\r\n')"
 fi
+if ! _uint_in_range "$RECORDED_CONC" 1 64 && [[ -n "$MODE_MANIFEST" && -f "$MODE_MANIFEST" ]]; then
+  RECORDED_CONC="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); v=d.get("max_concurrency"); print(v if type(v) is int and 1 <= v <= 64 else "")' "$MODE_MANIFEST" 2>/dev/null || true)"
+fi
 if [[ "$MODEL" == "nano" ]]; then
   EFFECTIVE_SERVE_CONCURRENCY="${NANO_SERVE_MAX_CONCURRENCY:-$FLARE_SERVE_MAX_CONCURRENCY}"
 else
@@ -168,8 +197,17 @@ fi
 # Probe supported flare run flags and validate runtime overrides against core metadata BEFORE stopping any live service.
 FLARE_PASS_KV_CODEC=""
 FLARE_PASS_KV_EXTEND=""
+FLARE_PASS_KV_LIMIT=""
 FLARE_PASS_PREFIX_MEM=""
-if [[ -n "$FLARE_LOSSLESS_KV_COMPRESSION" || -n "$FLARE_KV_CACHE_EXTEND" || -n "$FLARE_PREFIX_CACHE_MEMORY" ]]; then
+FLARE_PASS_PREFIX_DISK=""
+FLARE_PASS_PREFIX_DISK_LIMIT=""
+FLARE_PASS_PREFIX_DRAIN=""
+FLARE_PASS_PREFIX_MAX_AGE=""
+FLARE_PASS_SLEEP_IDLE=""
+FLARE_PASS_SLEEP_LEVEL=""
+FLARE_PASS_WAKE_REQ=""
+FLARE_PASS_NO_ADVERTISE=0
+if [[ -n "$FLARE_LOSSLESS_KV_COMPRESSION" || -n "$FLARE_KV_CACHE_EXTEND" || -n "$FLARE_KV_CACHE_LIMIT" || -n "$FLARE_PREFIX_CACHE_MEMORY" || -n "$FLARE_PREFIX_CACHE_DISK_ABS" || -n "$FLARE_PREFIX_CACHE_DISK_LIMIT" || -n "$FLARE_PREFIX_CACHE_DRAIN_ON_SHUTDOWN" || -n "$FLARE_PREFIX_CACHE_MAX_AGE" || -n "$FLARE_SLEEP_ON_IDLE" || -n "$WAKE_ON_REQ_NORM" || "$FLARE_ADVERTISE" == "0" ]]; then
   FLARE_RUN_HELP="$("$FLARE_BIN" run --help 2>&1 || true)"
   if [[ -n "$FLARE_LOSSLESS_KV_COMPRESSION" ]]; then
     if grep -Fq -- "--lossless-kv-compression" <<< "$FLARE_RUN_HELP"; then
@@ -187,6 +225,14 @@ if [[ -n "$FLARE_LOSSLESS_KV_COMPRESSION" || -n "$FLARE_KV_CACHE_EXTEND" || -n "
       exit 1
     fi
   fi
+  if [[ -n "$FLARE_KV_CACHE_LIMIT" ]]; then
+    if grep -Fq -- "--kv-cache-limit" <<< "$FLARE_RUN_HELP"; then
+      FLARE_PASS_KV_LIMIT="$FLARE_KV_CACHE_LIMIT"
+    else
+      echo "ERROR: FLARE_KV_CACHE_LIMIT='$FLARE_KV_CACHE_LIMIT' requested --kv-cache-limit, but installed flare does not support it." >&2
+      exit 1
+    fi
+  fi
   if [[ -n "$FLARE_PREFIX_CACHE_MEMORY" ]]; then
     if grep -Fq -- "--prefix-cache-memory" <<< "$FLARE_RUN_HELP"; then
       FLARE_PASS_PREFIX_MEM="$FLARE_PREFIX_CACHE_MEMORY"
@@ -194,6 +240,66 @@ if [[ -n "$FLARE_LOSSLESS_KV_COMPRESSION" || -n "$FLARE_KV_CACHE_EXTEND" || -n "
       echo "ERROR: FLARE_PREFIX_CACHE_MEMORY='$FLARE_PREFIX_CACHE_MEMORY' requested --prefix-cache-memory, but installed flare does not support it." >&2
       exit 1
     fi
+  fi
+  if [[ -n "$FLARE_PREFIX_CACHE_DISK_ABS" ]]; then
+    if grep -Eq -- '(^|[[:space:]])--prefix-cache-disk([[:space:]=]|$)' <<< "$FLARE_RUN_HELP"; then
+      FLARE_PASS_PREFIX_DISK="$FLARE_PREFIX_CACHE_DISK_ABS"
+    else
+      echo "ERROR: FLARE_PREFIX_CACHE_DISK='$FLARE_PREFIX_CACHE_DISK' requested --prefix-cache-disk, but installed flare does not support it." >&2
+      exit 1
+    fi
+  fi
+  if [[ -n "$FLARE_PREFIX_CACHE_DISK_LIMIT" ]]; then
+    if grep -Eq -- '(^|[[:space:]])--prefix-cache-disk-limit([[:space:]=]|$)' <<< "$FLARE_RUN_HELP"; then
+      FLARE_PASS_PREFIX_DISK_LIMIT="$FLARE_PREFIX_CACHE_DISK_LIMIT"
+    else
+      echo "ERROR: FLARE_PREFIX_CACHE_DISK_LIMIT='$FLARE_PREFIX_CACHE_DISK_LIMIT' requested --prefix-cache-disk-limit, but installed flare does not support it." >&2
+      exit 1
+    fi
+  fi
+  if [[ -n "$FLARE_PREFIX_CACHE_DRAIN_ON_SHUTDOWN" ]]; then
+    if grep -Eq -- '(^|[[:space:]])--prefix-cache-drain-on-shutdown([[:space:]=[]|$)' <<< "$FLARE_RUN_HELP"; then
+      FLARE_PASS_PREFIX_DRAIN="$FLARE_PREFIX_CACHE_DRAIN_ON_SHUTDOWN"
+    else
+      echo "ERROR: FLARE_PREFIX_CACHE_DRAIN_ON_SHUTDOWN='$FLARE_PREFIX_CACHE_DRAIN_ON_SHUTDOWN' requested --prefix-cache-drain-on-shutdown, but installed flare does not support it." >&2
+      exit 1
+    fi
+  fi
+  if [[ -n "$FLARE_PREFIX_CACHE_MAX_AGE" ]]; then
+    if grep -Eq -- '(^|[[:space:]])--prefix-cache-max-age([[:space:]=]|$)' <<< "$FLARE_RUN_HELP"; then
+      FLARE_PASS_PREFIX_MAX_AGE="$FLARE_PREFIX_CACHE_MAX_AGE"
+    else
+      echo "ERROR: FLARE_PREFIX_CACHE_MAX_AGE='$FLARE_PREFIX_CACHE_MAX_AGE' requested --prefix-cache-max-age, but installed flare does not support it." >&2
+      exit 1
+    fi
+  fi
+  if [[ -n "$FLARE_SLEEP_ON_IDLE" ]]; then
+    if grep -Eq -- '(^|[[:space:]])--sleep-on-idle([[:space:]=]|$)' <<< "$FLARE_RUN_HELP"; then
+      FLARE_PASS_SLEEP_IDLE="$FLARE_SLEEP_ON_IDLE"
+      if [[ "$FLARE_SLEEP_ON_IDLE_ACTIVE" == "1" ]] && _is_gb10_host && grep -Eq -- '(^|[[:space:]])--sleep-on-idle-level([[:space:]=]|$)' <<< "$FLARE_RUN_HELP"; then
+        # Integrated/UMA GPUs (GB10) reject Level 1 host-RAM sleep; Level 2 unmaps VMM physical pages while retaining graphs.
+        FLARE_PASS_SLEEP_LEVEL="2"
+      fi
+    else
+      echo "ERROR: FLARE_SLEEP_ON_IDLE='$FLARE_SLEEP_ON_IDLE' requested --sleep-on-idle, but installed flare does not support it." >&2
+      exit 1
+    fi
+  fi
+  if [[ -n "$WAKE_ON_REQ_NORM" ]]; then
+    local_wake_flag="--wake-on-request"
+    if [[ "$WAKE_ON_REQ_NORM" == "0" ]]; then
+      local_wake_flag="--no-wake-on-request"
+    fi
+    if grep -Eq -- "(^|[[:space:]])${local_wake_flag}([[:space:]]|$)" <<< "$FLARE_RUN_HELP"; then
+      FLARE_PASS_WAKE_REQ="$local_wake_flag"
+    else
+      echo "ERROR: FLARE_WAKE_ON_REQUEST='$FLARE_WAKE_ON_REQUEST' requested ${local_wake_flag}, but installed flare does not support it." >&2
+      exit 1
+    fi
+    unset local_wake_flag
+  fi
+  if [[ "$FLARE_ADVERTISE" == "0" ]] && grep -Eq -- '(^|[[:space:]])--no-advertise([[:space:]]|$)' <<< "$FLARE_RUN_HELP"; then
+    FLARE_PASS_NO_ADVERTISE=1
   fi
 fi
 
@@ -209,6 +315,14 @@ if [[ -f "$DEV_PUB_JSON" ]]; then
   DEV_META="$(_resolve_dev_publisher_fp "$DEV_PUB_JSON" "$VALIDATED_SIGNER_FP" "$VALIDATED_SIGNER_NS")"
   if [[ -n "$DEV_META" ]]; then
     IFS=$'\t' read -r DEV_FP DEV_NS <<< "$DEV_META"
+  fi
+fi
+
+# Prepare disk prefix cache directory BEFORE stopping any running service so unwritable paths fail closed.
+if [[ -n "$FLARE_PASS_PREFIX_DISK" ]]; then
+  if ! mkdir -p "$FLARE_PASS_PREFIX_DISK"; then
+    echo "ERROR: Failed to create FLARE_PREFIX_CACHE_DISK directory '$FLARE_PASS_PREFIX_DISK'." >&2
+    exit 1
   fi
 fi
 
@@ -253,8 +367,36 @@ fi
 if [[ -n "$FLARE_PASS_KV_EXTEND" ]]; then
   CMD+=(--kv-cache-extend "$FLARE_PASS_KV_EXTEND")
 fi
+if [[ -n "$FLARE_PASS_KV_LIMIT" ]]; then
+  CMD+=(--kv-cache-limit "$FLARE_PASS_KV_LIMIT")
+fi
 if [[ -n "$FLARE_PASS_PREFIX_MEM" ]]; then
   CMD+=(--prefix-cache-memory "$FLARE_PASS_PREFIX_MEM")
+fi
+if [[ -n "$FLARE_PASS_PREFIX_DISK" ]]; then
+  CMD+=(--prefix-cache-disk "$FLARE_PASS_PREFIX_DISK")
+fi
+if [[ -n "$FLARE_PASS_PREFIX_DISK_LIMIT" ]]; then
+  CMD+=(--prefix-cache-disk-limit "$FLARE_PASS_PREFIX_DISK_LIMIT")
+fi
+if [[ -n "$FLARE_PASS_PREFIX_DRAIN" ]]; then
+  # Upstream cli.rs:1866 sets require_equals = true for --prefix-cache-drain-on-shutdown.
+  CMD+=("--prefix-cache-drain-on-shutdown=${FLARE_PASS_PREFIX_DRAIN}")
+fi
+if [[ -n "$FLARE_PASS_PREFIX_MAX_AGE" ]]; then
+  CMD+=(--prefix-cache-max-age "$FLARE_PASS_PREFIX_MAX_AGE")
+fi
+if [[ -n "$FLARE_PASS_SLEEP_IDLE" ]]; then
+  CMD+=(--sleep-on-idle "$FLARE_PASS_SLEEP_IDLE")
+fi
+if [[ -n "$FLARE_PASS_SLEEP_LEVEL" ]]; then
+  CMD+=(--sleep-on-idle-level "$FLARE_PASS_SLEEP_LEVEL")
+fi
+if [[ -n "$FLARE_PASS_WAKE_REQ" ]]; then
+  CMD+=("$FLARE_PASS_WAKE_REQ")
+fi
+if (( FLARE_PASS_NO_ADVERTISE == 1 )); then
+  CMD+=(--no-advertise)
 fi
 
 if [[ -n "$DEV_FP" ]]; then
@@ -285,8 +427,16 @@ fi
 
 SYSTEMD_PROPS=(
   --property=LimitMEMLOCK=infinity
+  --property=UnsetEnvironment=CUDA_DEVICE_MAX_CONNECTIONS
   --setenv="HOME=$HOME"
 )
+if [[ "$SPARK_MALLOC_TRIM" == "1" ]]; then
+  SYSTEMD_PROPS+=(
+    --setenv=MALLOC_ARENA_MAX=4
+    --setenv=MALLOC_MMAP_THRESHOLD_=65536
+    --setenv=MALLOC_TRIM_THRESHOLD_=65536
+  )
+fi
 if [[ -n "$PIN_CPUS" ]]; then
   SYSTEMD_PROPS+=(--property="CPUAffinity=$PIN_CPUS")
 fi
@@ -294,17 +444,12 @@ fi
 echo "Starting HyperFlare (${FLARE_SERVICE}.service)..."
 echo "  Model:   $MODEL ($RECORD_KEY) -> $SERVED_MODEL_NAME"
 echo "  Package: $PACKAGE"
-echo "  Config:  drafts=$DRAFT_TOKENS, mem=${FLARE_MEMORY_LIMIT:-auto(greedy)}, policy=$FLARE_SCHEDULER_POLICY, serve_concurrency=${EFFECTIVE_SERVE_CONCURRENCY:-auto}, adaptive_verify=$FLARE_MTP_ADAPTIVE_VERIFICATION, kv_codec=${FLARE_PASS_KV_CODEC:-default}, prefix_mem=${FLARE_PASS_PREFIX_MEM:-default}, cpu_pin=${PIN_CPUS:-off}"
+echo "  Config:  drafts=$DRAFT_TOKENS, mem=${FLARE_MEMORY_LIMIT:-auto(greedy)}, kv_limit=${FLARE_PASS_KV_LIMIT:-auto}, policy=$FLARE_SCHEDULER_POLICY, serve_concurrency=${EFFECTIVE_SERVE_CONCURRENCY:-auto}, adaptive_verify=$FLARE_MTP_ADAPTIVE_VERIFICATION, kv_codec=${FLARE_PASS_KV_CODEC:-default}, prefix_mem=${FLARE_PASS_PREFIX_MEM:-default}, prefix_disk=${FLARE_PASS_PREFIX_DISK:-off}, sleep=${FLARE_PASS_SLEEP_IDLE:-off}${FLARE_PASS_SLEEP_LEVEL:+(L$FLARE_PASS_SLEEP_LEVEL)}, cpu_pin=${PIN_CPUS:-off}"
 echo "  Listen:  http://${HOST}:${PORT}/v1"
 
 systemd-run --user --unit="$FLARE_SERVICE" --collect \
   "${SYSTEMD_PROPS[@]}" \
   "${CMD[@]}" >/dev/null
-
-CURL_AUTH=()
-if [[ -n "$API_KEY" ]]; then
-  CURL_AUTH=(-H "Authorization: Bearer ${API_KEY}")
-fi
 
 echo "Waiting for HyperFlare on http://${PROBE_HOST}:${PORT}/v1/models (usually ~15-45s)..."
 MAX_WAIT=180
@@ -316,7 +461,7 @@ while (( ELAPSED < MAX_WAIT )); do
     journalctl --user -u "${FLARE_SERVICE}.service" -n 60 --no-pager >&2 || true
     exit 1
   fi
-  if curl -fsS --max-time 5 ${CURL_AUTH[@]+"${CURL_AUTH[@]}"} "http://${PROBE_HOST}:${PORT}/v1/models" >/dev/null 2>&1; then
+  if _curl_with_auth -fsS --max-time 5 "http://${PROBE_HOST}:${PORT}/v1/models" >/dev/null 2>&1; then
     CLEANUP_API_KEY=0
     echo "[OK] HyperFlare is ready at http://${PROBE_HOST}:${PORT}/v1 (model: ${SERVED_MODEL_NAME}) in ${ELAPSED}s!"
     echo "Follow logs with: journalctl --user -u ${FLARE_SERVICE}.service -f"
