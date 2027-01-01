@@ -152,13 +152,15 @@ for tool in git cargo uv nvcc protoc cmake ninja pkg-config systemd-run; do
 done
 if (( ${#MISSING_FLARE[@]} == 0 )); then
   ok "NVIDIA HyperFlare build tools present (git, cargo, uv, nvcc, protoc, cmake, ninja, pkg-config, systemd-run)"
-  CARGO_VER="$(cargo --version 2>/dev/null | awk '{print $2}')"
+  CARGO_VER="$((cargo --version 2>/dev/null || true) | awk '{print $2}')"
   CARGO_MAJOR="${CARGO_VER%%.*}"
   CARGO_MINOR="${CARGO_VER#*.}"; CARGO_MINOR="${CARGO_MINOR%%.*}"
-  if [[ "$CARGO_MAJOR" =~ ^[0-9]+$ && "$CARGO_MINOR" =~ ^[0-9]+$ ]] && (( CARGO_MAJOR < 1 || (CARGO_MAJOR == 1 && CARGO_MINOR < 88) )); then
+  if [[ -z "$CARGO_VER" ]]; then
+    warn "Could not determine cargo version ('cargo --version' failed)"
+  elif [[ "$CARGO_MAJOR" =~ ^[0-9]+$ && "$CARGO_MINOR" =~ ^[0-9]+$ ]] && (( CARGO_MAJOR < 1 || (CARGO_MAJOR == 1 && CARGO_MINOR < 88) )); then
     warn "cargo ${CARGO_VER} is older than 1.88 (required by NVIDIA/hyperflare-inference edition 2024). Run ./scripts/install-deps.sh or 'rustup update stable'."
   fi
-  NVCC_REL="$(nvcc --version 2>/dev/null | sed -nE 's/.*release ([0-9]+)\.([0-9]+).*/\1.\2/p' | head -n1)"
+  NVCC_REL="$((nvcc --version 2>/dev/null || true) | sed -nE 's/.*release ([0-9]+)\.([0-9]+).*/\1.\2/p' | head -n1)"
   if [[ -n "$NVCC_REL" ]]; then
     NVCC_MAJ="${NVCC_REL%%.*}"
     NVCC_MIN="${NVCC_REL##*.}"
@@ -167,6 +169,8 @@ if (( ${#MISSING_FLARE[@]} == 0 )); then
     else
       ok "CUDA toolkit (nvcc): ${NVCC_REL} (>= 13.2)"
     fi
+  else
+    warn "Could not determine CUDA toolkit nvcc version ('nvcc --version' failed)"
   fi
   if ! pkg-config --exists openssl liburing 2>/dev/null; then
     warn "Missing libssl-dev and/or liburing-dev headers for HyperFlare (run ./scripts/install-deps.sh or: sudo apt-get install -y libssl-dev liburing-dev python3-dev)"
@@ -468,7 +472,7 @@ PY
   VM_ZONE_RECLAIM_FILE="${VM_ZONE_RECLAIM_FILE:-/proc/sys/vm/zone_reclaim_mode}"
   if [[ -r "$VM_ZONE_RECLAIM_FILE" ]]; then
     ZONE_REC="$(tr -d '[:space:]' < "$VM_ZONE_RECLAIM_FILE" 2>/dev/null || true)"
-    if _is_uint "$ZONE_REC" && (( ZONE_REC != 0 )); then
+    if _is_uint "$ZONE_REC" && [[ "$ZONE_REC" != "0" ]]; then
       warn "vm.zone_reclaim_mode=${ZONE_REC} (expected 0 on GB10 UMA to avoid stalling local-zone reclaim loops)."
     fi
   fi

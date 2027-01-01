@@ -100,4 +100,4 @@ services:
       - --max-num-seqs
       - "${GLIMMER_MAX_NUM_SEQS:-64}"
       - --speculative-config
-      - '{"method":"dflash","model":"/model/assistant","num_speculative_tokens":${GLIMMER_DFLASH_TOKENS:-15}}'
+      - '{"method":"dflash","model":"/model/${GLIMMER_ASSISTANT_SUBDIR:-assistant}","num_speculative_tokens":${GLIMMER_DFLASH_TOKENS:-15}}'

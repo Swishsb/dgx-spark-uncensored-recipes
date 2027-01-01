@@ -23,11 +23,30 @@ if [[ -f "$REPO_ROOT/.env" ]]; then
       _v="${BASH_REMATCH[2]}"
       if [[ -z "${!_k+x}" ]]; then
         if [[ "$_v" =~ ^\"(([^\"\\]|\\.)*)\"[[:space:]]*(#.*)?$ ]]; then
-          _v="${BASH_REMATCH[1]}"
-          _v="${_v//\\\"/\"}"
-          _v="${_v//\\\\/\\}"
-          _v="${_v//\$HOME/$HOME}"
-          _v="${_v//\$\{HOME\}/$HOME}"
+          _raw_dq="${BASH_REMATCH[1]}"
+          _out="" _i=0 _len=${#_raw_dq}
+          while (( _i < _len )); do
+            _ch="${_raw_dq:_i:1}"
+            if [[ "$_ch" == "\\" && $(( _i + 1 )) -lt _len ]]; then
+              _next="${_raw_dq:_i+1:1}"
+              case "$_next" in
+                \"|\\|\$) _out+="$_next" ;;
+                *)        _out+="\\$_next" ;;
+              esac
+              _i=$(( _i + 2 ))
+            elif [[ "$_ch" == "\$" && "${_raw_dq:_i:5}" == '$HOME' && ( $(( _i + 5 )) -eq _len || ! "${_raw_dq:_i+5:1}" =~ [A-Za-z0-9_] ) ]]; then
+              _out+="$HOME"
+              _i=$(( _i + 5 ))
+            elif [[ "$_ch" == "\$" && "${_raw_dq:_i:7}" == '${HOME}' ]]; then
+              _out+="$HOME"
+              _i=$(( _i + 7 ))
+            else
+              _out+="$_ch"
+              _i=$(( _i + 1 ))
+            fi
+          done
+          _v="$_out"
+          unset _raw_dq _out _i _len _ch _next
         elif [[ "$_v" =~ ^\'([^\']*)\'[[:space:]]*(#.*)?$ ]]; then
           _v="${BASH_REMATCH[1]}"
         else
@@ -46,7 +65,12 @@ if [[ -f "$REPO_ROOT/.env" ]]; then
 fi
 
 _abs_path() {
-  local p="${1/#\~/$HOME}"
+  local p="$1"
+  if [[ "$p" == "~" ]]; then
+    p="$HOME"
+  elif [[ "$p" == "~/"* ]]; then
+    p="$HOME/${p#\~/}"
+  fi
   if [[ "$p" != /* ]]; then
     p="$PWD/$p"
   fi
@@ -499,6 +523,25 @@ _resolve_flare_bin() {
   fi
 }
 
+# Invoke curl without exposing API_KEY in process argv (passes Authorization header over stdin via -K -).
+_curl_with_auth() {
+  if [[ -n "${API_KEY:-}" ]]; then
+    local hdr_cfg
+    hdr_cfg="$(printf '%s' "$API_KEY" | python3 -c '
+import sys
+k = sys.stdin.read()
+if "\n" in k or "\r" in k:
+    sys.stderr.write("ERROR: API_KEY must not contain newline characters.\n")
+    sys.exit(1)
+k = k.replace("\\", "\\\\").replace("\"", "\\\"")
+print(f"header = \"Authorization: Bearer {k}\"")
+')" || return 1
+    curl -K - "$@" <<< "$hdr_cfg"
+  else
+    curl "$@"
+  fi
+}
+
 # Validate optional API_KEY before stopping services (passed via stdin to -c, never argv or heredoc).
 # Rejects newlines, whitespace-only keys (which flare trims to empty = disabled auth), and leading/trailing whitespace.
 _validate_api_key() {
@@ -669,10 +712,37 @@ _validate_prefix_cache_disk() {
   python3 - "$val" <<'PY' || return 1
 import sys, unicodedata
 raw = sys.argv[1]
-if not raw.strip() or "\n" in raw or "\r" in raw or any(unicodedata.category(c) == "Cc" for c in raw):
-    sys.stderr.write(f"ERROR: Invalid FLARE_PREFIX_CACHE_DISK={raw!r} (expected non-empty directory path without control characters).\n")
+if not raw or raw.strip() != raw or "\n" in raw or "\r" in raw or any(unicodedata.category(c) == "Cc" for c in raw):
+    sys.stderr.write(f"ERROR: Invalid FLARE_PREFIX_CACHE_DISK={raw!r} (expected non-empty directory path without leading/trailing whitespace or control characters).\n")
     sys.exit(1)
 PY
+  # Fail closed on dangling/non-directory symlinks or non-directory ancestors BEFORE realpath -m resolves past them.
+  local _chk_path="$val"
+  if [[ "$_chk_path" == "~" ]]; then
+    _chk_path="$HOME"
+  elif [[ "$_chk_path" == "~/"* ]]; then
+    _chk_path="$HOME/${_chk_path#\~/}"
+  fi
+  if [[ "$_chk_path" != /* ]]; then
+    _chk_path="$PWD/$_chk_path"
+  fi
+  local _walk="$_chk_path"
+  while [[ "$_walk" != "/" && "$_walk" == */ ]]; do
+    _walk="${_walk%/}"
+  done
+  while [[ -n "$_walk" && "$_walk" != "/" ]]; do
+    if [[ -L "$_walk" && ! -d "$_walk" ]]; then
+      echo "ERROR: FLARE_PREFIX_CACHE_DISK='${val}' contains dangling or non-directory symlink '${_walk}' (refusing to create directory at broken symlink target)." >&2
+      return 1
+    elif [[ -e "$_walk" && ! -d "$_walk" ]]; then
+      echo "ERROR: FLARE_PREFIX_CACHE_DISK='${val}' contains non-directory component '${_walk}'." >&2
+      return 1
+    fi
+    local _parent
+    _parent="$(dirname "$_walk")"
+    [[ "$_parent" == "$_walk" ]] && break
+    _walk="$_parent"
+  done
   FLARE_PREFIX_CACHE_DISK_ABS="$(_abs_path "$val")"
   if [[ -e "$FLARE_PREFIX_CACHE_DISK_ABS" && ! -d "$FLARE_PREFIX_CACHE_DISK_ABS" ]]; then
     echo "ERROR: FLARE_PREFIX_CACHE_DISK='${FLARE_PREFIX_CACHE_DISK_ABS}' exists and is not a directory." >&2
@@ -1540,9 +1610,36 @@ while i < len(parts):
         has_mem = mem_bytes > 0
     elif flag == "--prefix-cache-disk":
         val, i = take_val(flag, val, i)
-        if not val.strip():
-            sys.stderr.write("ERROR: --prefix-cache-disk in EXTRA_FLARE_ARGS requires a non-empty directory path.\n")
+        if not val or val.strip() != val or "\n" in val or "\r" in val or any(unicodedata.category(c) == "Cc" for c in val):
+            sys.stderr.write(
+                f"ERROR: Invalid --prefix-cache-disk={val!r} in EXTRA_FLARE_ARGS (expected non-empty directory path without leading/trailing whitespace or control characters).\n"
+            )
             sys.exit(1)
+        chk_p = val
+        if chk_p == "~":
+            chk_p = os.environ.get("HOME", "")
+        elif chk_p.startswith("~/"):
+            chk_p = os.path.join(os.environ.get("HOME", ""), chk_p[2:])
+        if not os.path.isabs(chk_p):
+            chk_p = os.path.join(os.getcwd(), chk_p)
+        walk = chk_p
+        while walk != "/" and walk.endswith("/"):
+            walk = walk[:-1]
+        while walk and walk != "/":
+            if os.path.islink(walk) and not os.path.isdir(walk):
+                sys.stderr.write(
+                    f"ERROR: --prefix-cache-disk='{val}' in EXTRA_FLARE_ARGS contains dangling or non-directory symlink '{walk}'.\n"
+                )
+                sys.exit(1)
+            if os.path.exists(walk) and not os.path.isdir(walk):
+                sys.stderr.write(
+                    f"ERROR: --prefix-cache-disk='{val}' in EXTRA_FLARE_ARGS contains non-directory component '{walk}'.\n"
+                )
+                sys.exit(1)
+            parent = os.path.dirname(walk)
+            if parent == walk:
+                break
+            walk = parent
         has_disk = True
     elif flag == "--prefix-cache-disk-limit":
         val, i = take_val(flag, val, i)
@@ -3600,7 +3697,7 @@ LLAMA_SWAP_PRELOAD="${LLAMA_SWAP_PRELOAD:-nano}"
 LLAMA_SWAP_CONCURRENCY_LIMIT="${LLAMA_SWAP_CONCURRENCY_LIMIT:-}"
 # 0 = disable llama-swap's background `nvidia-smi --loop 5` polling (which polls [N/A] fields on GB10 UMA); 1 = enable.
 LLAMA_SWAP_PERF_MONITOR="${LLAMA_SWAP_PERF_MONITOR:-0}"
-# MB of gzipped request/response capture buffer kept in llama-swap RAM (0 = off; upstream default is 5 MB).
+# MB of zstd+CBOR request/response capture buffer kept in llama-swap RAM (0 = off; upstream default is 5 MB).
 LLAMA_SWAP_CAPTURE_BUFFER="${LLAMA_SWAP_CAPTURE_BUFFER:-0}"
 # 0 = do not inject synthetic loading-status reasoning SSE chunks (preserves accurate cold-swap TTFT & strict API clients); 1 = enable.
 LLAMA_SWAP_SEND_LOADING_STATE="${LLAMA_SWAP_SEND_LOADING_STATE:-0}"

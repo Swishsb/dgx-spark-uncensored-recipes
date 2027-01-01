@@ -182,6 +182,9 @@ RECORDED_CONC=""
 if [[ -n "$MODE_CONC_RECORD" && -f "$MODE_CONC_RECORD" ]]; then
   RECORDED_CONC="$(head -n 1 "$MODE_CONC_RECORD" | tr -d '\r\n')"
 fi
+if ! _uint_in_range "$RECORDED_CONC" 1 64 && [[ -n "$MODE_MANIFEST" && -f "$MODE_MANIFEST" ]]; then
+  RECORDED_CONC="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); v=d.get("max_concurrency"); print(v if type(v) is int and 1 <= v <= 64 else "")' "$MODE_MANIFEST" 2>/dev/null || true)"
+fi
 if [[ "$MODEL" == "nano" ]]; then
   EFFECTIVE_SERVE_CONCURRENCY="${NANO_SERVE_MAX_CONCURRENCY:-$FLARE_SERVE_MAX_CONCURRENCY}"
 else
@@ -448,11 +451,6 @@ systemd-run --user --unit="$FLARE_SERVICE" --collect \
   "${SYSTEMD_PROPS[@]}" \
   "${CMD[@]}" >/dev/null
 
-CURL_AUTH=()
-if [[ -n "$API_KEY" ]]; then
-  CURL_AUTH=(-H "Authorization: Bearer ${API_KEY}")
-fi
-
 echo "Waiting for HyperFlare on http://${PROBE_HOST}:${PORT}/v1/models (usually ~15-45s)..."
 MAX_WAIT=180
 ELAPSED=0
@@ -463,7 +461,7 @@ while (( ELAPSED < MAX_WAIT )); do
     journalctl --user -u "${FLARE_SERVICE}.service" -n 60 --no-pager >&2 || true
     exit 1
   fi
-  if curl -fsS --max-time 5 ${CURL_AUTH[@]+"${CURL_AUTH[@]}"} "http://${PROBE_HOST}:${PORT}/v1/models" >/dev/null 2>&1; then
+  if _curl_with_auth -fsS --max-time 5 "http://${PROBE_HOST}:${PORT}/v1/models" >/dev/null 2>&1; then
     CLEANUP_API_KEY=0
     echo "[OK] HyperFlare is ready at http://${PROBE_HOST}:${PORT}/v1 (model: ${SERVED_MODEL_NAME}) in ${ELAPSED}s!"
     echo "Follow logs with: journalctl --user -u ${FLARE_SERVICE}.service -f"
