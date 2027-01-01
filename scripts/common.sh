@@ -202,11 +202,26 @@ RECIPES_REF="${RECIPES_REF:-main}"
 # Example: HYPERFLARE_PR_NUMBERS="1302" adds --no-gpu-kv-codec (reclaims 8 KV-codec SMs on R580/CUDA 13.0 or 2 SMs on R595+/CUDA 13.1+).
 HYPERFLARE_PR_NUMBERS="${HYPERFLARE_PR_NUMBERS:-}"
 RECIPES_PR_NUMBERS="${RECIPES_PR_NUMBERS:-}"
+# Optional local-inference-lab/flashinfer git ref & PR numbers (empty = use recipes-pinned flashinfer-python).
+FLASHINFER_REF="${FLASHINFER_REF:-}"
+FLASHINFER_PR_NUMBERS="${FLASHINFER_PR_NUMBERS:-}"
+# 0 (default) = keep flashinfer-python fresh when RECIPES_REF=main even if HYPERFLARE_PR_NUMBERS is set; 1 = skip.
+FLARE_SKIP_FLASHINFER_UPGRADE="${FLARE_SKIP_FLASHINFER_UPGRADE:-0}"
 FLARE_MODE="${FLARE_MODE:-OPT1}"
 # Empty = HyperFlare auto/greedy allocator (retains ~8 GiB host OS reserve on 119.7 GiB GB10; e.g. -10G for extra cushion).
 FLARE_MEMORY_LIMIT="${FLARE_MEMORY_LIMIT:-}"
-# Rust compiler flags for flare-cli (--profile dist adds thin LTO + codegen-units=1; set FLARE_RUSTFLAGS="" to disable native tuning).
+# Rust & C/C++ compiler flags for flare-cli (--profile dist adds thin LTO + codegen-units=1; set "" to disable native tuning).
 FLARE_RUSTFLAGS="${FLARE_RUSTFLAGS--C target-cpu=native}"
+_flare_default_c_arch=""
+case "$(uname -m 2>/dev/null || true)" in
+  aarch64|arm64) _flare_default_c_arch="-mcpu=native" ;;
+  x86_64|amd64)  _flare_default_c_arch="-march=native" ;;
+esac
+FLARE_CFLAGS="${FLARE_CFLAGS-$_flare_default_c_arch}"
+FLARE_CXXFLAGS="${FLARE_CXXFLAGS-$_flare_default_c_arch}"
+unset _flare_default_c_arch
+# Cargo dist/release LTO mode: thin (default, fast link) or fat (whole-program cross-crate LTO; never sets panic=abort).
+FLARE_LTO="${FLARE_LTO:-thin}"
 FLARE_SCHEDULER_POLICY="${FLARE_SCHEDULER_POLICY:-balanced}"
 case "$FLARE_SCHEDULER_POLICY" in
   balanced|throughput|interactive) ;;
@@ -258,14 +273,38 @@ NANO_FLARE_DRAFT_TOKENS="${NANO_FLARE_DRAFT_TOKENS:-}"
 # Nano opt-in --no-stream-overlap (0|1; serializes branches to A/B reclaiming conditional sm_count//4 overlap SMs on TP1).
 NANO_NO_STREAM_OVERLAP="${NANO_NO_STREAM_OVERLAP:-0}"
 # Allowlisted FlashInfer b12x export env vars forwarded through systemd-run --user (hashed into canonical manifests):
-#   Lossless Blackwell toggles: B12X_SM120_CONSUMER_PDL, B12X_SM120_DSMEM_SPLIT, B12X_TC_GEMV_DSMEM_SPLIT
-#   Opt-in NON-LOSSLESS toggle: B12X_TURBO_ATTN (FP8 MMA paged attention; verify KLD before use)
-#   Compile concurrency:        B12X_COMPILE_WORKERS (does not affect generated kernels)
+#   Lossless global SM12x toggles: B12X_SM120_CONSUMER_PDL, B12X_SM120_DSMEM_SPLIT, B12X_TC_GEMV_DSMEM_SPLIT
+#   Lossless granular per-op PDL:  B12X_NVFP4_TC_GEMV_PDL, B12X_MXFP8_TC_GEMV_PDL, B12X_WO_TC_GEMV_PDL,
+#                                  B12X_BF16_GEMV_PDL, B12X_DSA_INDEXER_PDL, B12X_WARP_HIST_TOPK_PDL,
+#                                  B12X_PREFILL_128X256_PDL, B12X_SITU_MOE_PDL, B12X_SPEC_FUSE_PDL
+#   Lossless SM121 DSA / dense / paged tuning: B12X_FUSED_FP8_PREFILL, B12X_DENSE_ATOM_24,
+#                                  B12X_PAGED_DECODE_GRAPH_CHUNK_PAGES, B12X_PAGED_DECODE_GRAPH_MIN_CHUNK_PAGES
+#   Opt-in NON-LOSSLESS toggle:    B12X_TURBO_ATTN (FP8 MMA paged attention; verify KLD before use)
+#   Compile concurrency:           B12X_COMPILE_WORKERS (does not affect generated kernels)
 B12X_SM120_CONSUMER_PDL="${B12X_SM120_CONSUMER_PDL:-}"
 B12X_SM120_DSMEM_SPLIT="${B12X_SM120_DSMEM_SPLIT:-}"
 B12X_TC_GEMV_DSMEM_SPLIT="${B12X_TC_GEMV_DSMEM_SPLIT:-}"
+B12X_NVFP4_TC_GEMV_PDL="${B12X_NVFP4_TC_GEMV_PDL:-}"
+B12X_MXFP8_TC_GEMV_PDL="${B12X_MXFP8_TC_GEMV_PDL:-}"
+B12X_WO_TC_GEMV_PDL="${B12X_WO_TC_GEMV_PDL:-}"
+B12X_BF16_GEMV_PDL="${B12X_BF16_GEMV_PDL:-}"
+B12X_DSA_INDEXER_PDL="${B12X_DSA_INDEXER_PDL:-}"
+B12X_WARP_HIST_TOPK_PDL="${B12X_WARP_HIST_TOPK_PDL:-}"
+B12X_PREFILL_128X256_PDL="${B12X_PREFILL_128X256_PDL:-}"
+B12X_SITU_MOE_PDL="${B12X_SITU_MOE_PDL:-}"
+B12X_SPEC_FUSE_PDL="${B12X_SPEC_FUSE_PDL:-}"
+B12X_FUSED_FP8_PREFILL="${B12X_FUSED_FP8_PREFILL:-}"
+B12X_DENSE_ATOM_24="${B12X_DENSE_ATOM_24:-}"
+B12X_PAGED_DECODE_GRAPH_CHUNK_PAGES="${B12X_PAGED_DECODE_GRAPH_CHUNK_PAGES:-}"
+B12X_PAGED_DECODE_GRAPH_MIN_CHUNK_PAGES="${B12X_PAGED_DECODE_GRAPH_MIN_CHUNK_PAGES:-}"
 B12X_TURBO_ATTN="${B12X_TURBO_ATTN:-}"
 B12X_COMPILE_WORKERS="${B12X_COMPILE_WORKERS:-}"
+# Export iteration & graph-policy helpers (0/empty preserves baseline manifest hashes):
+FLARE_REUSE_WEIGHTS="${FLARE_REUSE_WEIGHTS:-0}"
+FLARE_COMPILE_WORKERS="${FLARE_COMPILE_WORKERS:-}"
+FLARE_EXPORT_NO_ADAPTIVE_VERIFICATION="${FLARE_EXPORT_NO_ADAPTIVE_VERIFICATION:-0}"
+# Export CPU affinity (auto = pass all online CPUs when kernel isolcpus is active so nvcc/CuTe-DSL compiles use all cores; off | <list>).
+SPARK_EXPORT_CPU_AFFINITY="${SPARK_EXPORT_CPU_AFFINITY:-auto}"
 # Lossless Nano export speedups (auto = enable when supported by installed hyperflare-recipes)
 FLARE_LM_HEAD_QUANT="${FLARE_LM_HEAD_QUANT:-auto}"
 FLARE_EXPERT_SCALE_COMPRESSION="${FLARE_EXPERT_SCALE_COMPRESSION:-auto}"
@@ -283,6 +322,8 @@ NANO_MIXED_PREFILL="${NANO_MIXED_PREFILL:-0}"
 # Nano LocalSpark lossless draft-only local window (empty = off; integer >= 16, e.g. 256):
 #   Replaces paged MTP KV & draft DSA indexer scans (-17.96% KV page size; incompatible with packed/mixed prefill).
 NANO_MTP_LOCAL_WINDOW="${NANO_MTP_LOCAL_WINDOW:-}"
+# Nano optional LocalSpark MTP overlay safetensors path (draft-only weights; preserves long-context acceptance with NANO_MTP_LOCAL_WINDOW).
+NANO_MTP_OVERLAY="${NANO_MTP_OVERLAY:-}"
 # Glimmer HyperFlare defaults (#588; parallel DFlash-2 supports up to 15 drafts).
 # bf16 KV matches the checkpoint's unquantized KV (kv_cache_quant_algo=null) and fits 1M ctx in ~13.9 GB on 128 GB Spark;
 # set GLIMMER_KV_DTYPE=fp8 for opt-in 2x-denser FP8 KV cache.
@@ -476,6 +517,101 @@ if avail_ranges is not None:
     missing = sorted(req - avail)
     if missing:
         sys.stderr.write(f"ERROR: SPARK_CPU_AFFINITY={spec!r} references offline/nonexistent CPU(s): {missing}.\n")
+        sys.exit(1)
+
+print(",".join(f"{a}-{b}" if a != b else str(a) for a, b in req_ranges))
+PY
+)" || return 1
+      printf '%s' "$norm_cpus"
+      ;;
+  esac
+}
+
+# Resolve export CPU affinity for hyperflare-export.sh (systemd-run --user):
+#   auto = when kernel isolcpus is active, return all online CPUs so nvcc/CuTe-DSL compiles use every core; otherwise empty.
+#   off/none/"" = empty (no CPUAffinity override).
+#   <list> = validated ascending CPU list (e.g. "0-19").
+_resolve_export_cpu_affinity() {
+  case "$SPARK_EXPORT_CPU_AFFINITY" in
+    ""|off|none)
+      return 0
+      ;;
+    auto)
+      local iso_file="${CPU_ISOLATED_FILE:-/sys/devices/system/cpu/isolated}"
+      local onl_file="${CPU_ONLINE_FILE:-/sys/devices/system/cpu/online}"
+      if [[ -r "$iso_file" ]]; then
+        local iso=""
+        iso="$(tr -d '[:space:]' < "$iso_file" 2>/dev/null || true)"
+        if [[ -n "$iso" && -r "$onl_file" ]]; then
+          tr -d '[:space:]' < "$onl_file" 2>/dev/null || true
+        fi
+      fi
+      return 0
+      ;;
+    *)
+      local norm_cpus=""
+      norm_cpus="$(python3 - "$SPARK_EXPORT_CPU_AFFINITY" "${CPU_ONLINE_FILE:-/sys/devices/system/cpu/online}" <<'PY'
+import os, re, sys, unicodedata
+
+spec, online_path = sys.argv[1], sys.argv[2]
+
+def parse_ranges(text, allow_controls=False):
+    if not allow_controls and any(unicodedata.category(c) == "Cc" for c in text):
+        return None
+    ranges = []
+    for part in text.strip().split(","):
+        part = part.strip()
+        if not part:
+            return None
+        if "-" in part:
+            pieces = part.split("-")
+            if len(pieces) != 2 or not all(re.fullmatch(r"(0|[1-9][0-9]*)", x, re.ASCII) for x in pieces):
+                return None
+            a, b = int(pieces[0]), int(pieces[1])
+            if a > b:
+                return None
+            ranges.append((a, b))
+        else:
+            if not re.fullmatch(r"(0|[1-9][0-9]*)", part, re.ASCII):
+                return None
+            v = int(part)
+            ranges.append((v, v))
+    return ranges if ranges else None
+
+req_ranges = parse_ranges(spec, allow_controls=False)
+if not req_ranges:
+    sys.stderr.write(f"ERROR: Invalid SPARK_EXPORT_CPU_AFFINITY={spec!r} (expected auto, off, or ascending CPU list like '0-19').\n")
+    sys.exit(1)
+
+avail_ranges = None
+if os.path.isfile(online_path):
+    try:
+        with open(online_path, "r", encoding="utf-8") as f:
+            avail_ranges = parse_ranges(f.read(), allow_controls=True)
+    except OSError:
+        avail_ranges = None
+if avail_ranges is None:
+    cnt = os.cpu_count()
+    if cnt and cnt > 0:
+        avail_ranges = [(0, cnt - 1)]
+
+max_allowed = max((b for _, b in avail_ranges), default=65535) if avail_ranges else 65535
+for a, b in req_ranges:
+    if b > max_allowed:
+        sys.stderr.write(f"ERROR: SPARK_EXPORT_CPU_AFFINITY={spec!r} references offline/nonexistent CPU(s) above max online CPU {max_allowed}.\n")
+        sys.exit(1)
+
+avail = set()
+if avail_ranges is not None:
+    for a, b in avail_ranges:
+        if b - a <= 65536:
+            avail.update(range(a, b + 1))
+    req = set()
+    for a, b in req_ranges:
+        req.update(range(a, b + 1))
+    missing = sorted(req - avail)
+    if missing:
+        sys.stderr.write(f"ERROR: SPARK_EXPORT_CPU_AFFINITY={spec!r} references offline/nonexistent CPU(s): {missing}.\n")
         sys.exit(1)
 
 print(",".join(f"{a}-{b}" if a != b else str(a) for a, b in req_ranges))
@@ -3439,9 +3575,70 @@ _flare_init_ignition_caps() {
   return 0
 }
 
+# Validate and serialize all kernel-affecting allowlisted B12X_* export env vars into compact sorted JSON.
+# Note: B12X_COMPILE_WORKERS does not affect generated kernels and is excluded so compile parallelism never splits hashes.
+# Note: B12X_TURBO_ATTN=0 is excluded from the manifest dict (matching baseline unset behavior) while still forwarded on export.
+_collect_b12x_manifest_json() {
+  local pairs=()
+  local name raw norm
+  for name in \
+    B12X_SM120_CONSUMER_PDL \
+    B12X_SM120_DSMEM_SPLIT \
+    B12X_TC_GEMV_DSMEM_SPLIT \
+    B12X_NVFP4_TC_GEMV_PDL \
+    B12X_MXFP8_TC_GEMV_PDL \
+    B12X_WO_TC_GEMV_PDL \
+    B12X_BF16_GEMV_PDL \
+    B12X_DSA_INDEXER_PDL \
+    B12X_WARP_HIST_TOPK_PDL \
+    B12X_PREFILL_128X256_PDL \
+    B12X_SITU_MOE_PDL \
+    B12X_SPEC_FUSE_PDL \
+    B12X_FUSED_FP8_PREFILL \
+    B12X_DENSE_ATOM_24; do
+    raw="${!name:-}"
+    if [[ -n "$raw" ]]; then
+      norm="$(_norm_b12x_bool "$raw" "$name")" || return 1
+      pairs+=("${name}=${norm}")
+    fi
+  done
+  for name in \
+    B12X_PAGED_DECODE_GRAPH_CHUNK_PAGES \
+    B12X_PAGED_DECODE_GRAPH_MIN_CHUNK_PAGES; do
+    raw="${!name:-}"
+    if [[ -n "$raw" ]]; then
+      if ! _uint_in_range "$raw" 1 1048576; then
+        echo "ERROR: Invalid ${name}='${raw}' (expected canonical integer 1..1048576)." >&2
+        return 1
+      fi
+      pairs+=("${name}=${raw}")
+    fi
+  done
+  if [[ -n "${B12X_PAGED_DECODE_GRAPH_CHUNK_PAGES:-}" && -n "${B12X_PAGED_DECODE_GRAPH_MIN_CHUNK_PAGES:-}" ]] && \
+     (( B12X_PAGED_DECODE_GRAPH_MIN_CHUNK_PAGES > B12X_PAGED_DECODE_GRAPH_CHUNK_PAGES )); then
+    echo "ERROR: B12X_PAGED_DECODE_GRAPH_MIN_CHUNK_PAGES (${B12X_PAGED_DECODE_GRAPH_MIN_CHUNK_PAGES}) must be <= B12X_PAGED_DECODE_GRAPH_CHUNK_PAGES (${B12X_PAGED_DECODE_GRAPH_CHUNK_PAGES})." >&2
+    return 1
+  fi
+  if [[ -n "$B12X_TURBO_ATTN" && "$B12X_TURBO_ATTN" != "0" && "$B12X_TURBO_ATTN" != "1" ]]; then
+    echo "ERROR: Invalid B12X_TURBO_ATTN='$B12X_TURBO_ATTN' (expected empty, 0, or 1)." >&2
+    return 1
+  fi
+  if [[ "$B12X_TURBO_ATTN" == "1" ]]; then
+    pairs+=("B12X_TURBO_ATTN=1")
+  fi
+  python3 -c '
+import json, sys
+out = {}
+for item in sys.argv[1:]:
+    k, v = item.split("=", 1)
+    out[k] = v
+print(json.dumps(out, sort_keys=True, separators=(",", ":")))
+' ${pairs[@]+"${pairs[@]}"}
+}
+
 # Build canonical JSON manifest of all export-affecting inputs using parent-shell resolved capabilities.
-# PR #5-specific fields (no_stream_overlap, b12x_env) are omitted when at their default-off values so
-# baseline PR #4 and PR #5 records produce identical hashes and require zero re-export across layers.
+# Optional fields (no_stream_overlap, b12x_env, mtp_overlay, export_no_adaptive_verification) are omitted when at
+# their default-off values so baseline records stay 100% byte-identical across PR layers with zero re-exports.
 _flare_core_manifest_json() {
   local model="$1"
   local eff_no_gpu_kv="$FLARE_EFF_NO_GPU_KV_CODEC"
@@ -3449,16 +3646,17 @@ _flare_core_manifest_json() {
     echo "ERROR: _flare_init_ignition_caps must be called before _flare_core_manifest_json." >&2
     return 1
   fi
-  local pdl_norm dsmem_norm gemv_dsmem_norm
-  pdl_norm="$(_norm_b12x_bool "$B12X_SM120_CONSUMER_PDL" "B12X_SM120_CONSUMER_PDL")" || return 1
-  dsmem_norm="$(_norm_b12x_bool "$B12X_SM120_DSMEM_SPLIT" "B12X_SM120_DSMEM_SPLIT")" || return 1
-  gemv_dsmem_norm="$(_norm_b12x_bool "$B12X_TC_GEMV_DSMEM_SPLIT" "B12X_TC_GEMV_DSMEM_SPLIT")" || return 1
-  if [[ -n "$B12X_TURBO_ATTN" && "$B12X_TURBO_ATTN" != "0" && "$B12X_TURBO_ATTN" != "1" ]]; then
-    echo "ERROR: Invalid B12X_TURBO_ATTN='$B12X_TURBO_ATTN' (expected empty, 0, or 1)." >&2
-    return 1
-  fi
+  case "$FLARE_EXPORT_NO_ADAPTIVE_VERIFICATION" in
+    0|1) ;;
+    *)
+      echo "ERROR: Invalid FLARE_EXPORT_NO_ADAPTIVE_VERIFICATION='$FLARE_EXPORT_NO_ADAPTIVE_VERIFICATION' (expected 0 or 1)." >&2
+      return 1
+      ;;
+  esac
+  local b12x_json
+  b12x_json="$(_collect_b12x_manifest_json)" || return 1
   if [[ "$model" == "nano" ]]; then
-    local nano_k eff_lmh eff_esc eff_dhead chunk
+    local nano_k eff_lmh eff_esc eff_dhead chunk overlay_abs=""
     nano_k="$(_nano_export_draft_tokens)" || return 1
     eff_lmh="$FLARE_EFF_NANO_LM_HEAD"
     eff_esc="$FLARE_EFF_NANO_EXPERT_SCALE"
@@ -3467,6 +3665,13 @@ _flare_core_manifest_json() {
     else
       eff_dhead="${DRAFT_HEAD_QUANT:-none}"
     fi
+    if [[ -n "$NANO_MTP_OVERLAY" ]]; then
+      if [[ -z "${NANO_MTP_OVERLAY//[[:space:]]/}" ]]; then
+        echo "ERROR: Invalid NANO_MTP_OVERLAY='$NANO_MTP_OVERLAY' (must not be whitespace-only)." >&2
+        return 1
+      fi
+      overlay_abs="$(_abs_path "$NANO_MTP_OVERLAY")"
+    fi
     chunk="${FLARE_PREFILL_CHUNK_SIZE:-4096}"
     python3 - \
       "$NANO_HF_REPO" "$NANO_HF_REVISION" "$NANO_MODEL_DIR" \
@@ -3474,18 +3679,14 @@ _flare_core_manifest_json() {
       "$NANO_MOE_W2_COMPACT" "$NANO_DENSE_QUANT" "$NANO_PACKED_PREFILL" "$NANO_MIXED_PREFILL" "$NANO_MTP_LOCAL_WINDOW" "$NANO_NO_STREAM_OVERLAP" \
       "$FLARE_MAX_CONCURRENCY" "$FLARE_IMAGE_CONCURRENCY" "$chunk" "$FLARE_SPEC_TOKEN_CAPACITY" "$FLARE_INCLUDE_NO_MTP" \
       "$FLARE_AUTOTUNE_EFFORT" "$FLARE_LOCK_GPU_CLOCKS" "$eff_no_gpu_kv" \
-      "$pdl_norm" "$dsmem_norm" "$gemv_dsmem_norm" "$B12X_TURBO_ATTN" <<'PY'
+      "$b12x_json" "$B12X_TURBO_ATTN" "$overlay_abs" "$FLARE_EXPORT_NO_ADAPTIVE_VERIFICATION" <<'PY'
 import json, sys
 (hf_repo, hf_rev, model_dir, mode, k, dhead, lmh, esc,
  w2c, dense, packed, mixed, mtpw, noso, max_c, img_c, chunk, cap, inc_nomtp,
- autotune, lock_clk, no_gpu_kv, pdl, dsmem, gdsmem, turbo) = sys.argv[1:]
+ autotune, lock_clk, no_gpu_kv, b12x_json, turbo, overlay_abs, exp_no_adapt) = sys.argv[1:]
 k_i = int(k)
 turbo_on = (turbo == "1")
-b12x_env = {}
-if pdl != "": b12x_env["B12X_SM120_CONSUMER_PDL"] = pdl
-if dsmem != "": b12x_env["B12X_SM120_DSMEM_SPLIT"] = dsmem
-if gdsmem != "": b12x_env["B12X_TC_GEMV_DSMEM_SPLIT"] = gdsmem
-if turbo_on: b12x_env["B12X_TURBO_ATTN"] = "1"
+b12x_env = json.loads(b12x_json)
 lossless_target = (mode == "OPT1" and dense == "" and w2c in ("", "e4m1") and not turbo_on)
 obj = {
     "schema": 2,
@@ -3517,6 +3718,10 @@ obj = {
 }
 if noso == "1":
     obj["no_stream_overlap"] = True
+if k_i > 0 and overlay_abs:
+    obj["mtp_overlay"] = overlay_abs
+if k_i > 0 and exp_no_adapt == "1":
+    obj["export_no_adaptive_verification"] = True
 if b12x_env:
     obj["b12x_env"] = b12x_env
 print(json.dumps(obj, sort_keys=True, separators=(",", ":")))
@@ -3532,19 +3737,15 @@ PY
       "$GLIMMER_DRAFT_HEAD_QUANT" "$GLIMMER_DRAFT_BODY_QUANT" "$FLARE_SPEC_GRAPH_BUDGET" \
       "$FLARE_LANGUAGE_MODEL_ONLY" "$FLARE_MAX_CONCURRENCY" "$FLARE_IMAGE_CONCURRENCY" "$chunk" "$FLARE_SPEC_TOKEN_CAPACITY" "$FLARE_INCLUDE_NO_MTP" \
       "$FLARE_AUTOTUNE_EFFORT" "$FLARE_LOCK_GPU_CLOCKS" "$eff_no_gpu_kv" \
-      "$pdl_norm" "$dsmem_norm" "$gemv_dsmem_norm" "$B12X_TURBO_ATTN" <<'PY'
+      "$b12x_json" "$B12X_TURBO_ATTN" "$FLARE_EXPORT_NO_ADAPTIVE_VERIFICATION" <<'PY'
 import json, sys
 (hf_repo, hf_rev, model_dir, kv_dtype, k, asst_repo, asst_rev, asst_dir,
  dhead, dbody, gbudget, text_only, max_c, img_c, chunk, cap, inc_nomtp,
- autotune, lock_clk, no_gpu_kv, pdl, dsmem, gdsmem, turbo) = sys.argv[1:]
+ autotune, lock_clk, no_gpu_kv, b12x_json, turbo, exp_no_adapt) = sys.argv[1:]
 k_i = int(k)
 is_text = text_only == "1"
 turbo_on = (turbo == "1")
-b12x_env = {}
-if pdl != "": b12x_env["B12X_SM120_CONSUMER_PDL"] = pdl
-if dsmem != "": b12x_env["B12X_SM120_DSMEM_SPLIT"] = dsmem
-if gdsmem != "": b12x_env["B12X_TC_GEMV_DSMEM_SPLIT"] = gdsmem
-if turbo_on: b12x_env["B12X_TURBO_ATTN"] = "1"
+b12x_env = json.loads(b12x_json)
 obj = {
     "schema": 2,
     "model": "glimmer",
@@ -3571,6 +3772,8 @@ obj = {
     "lossless_target": not turbo_on,
     "lossless_kv": kv_dtype == "bf16",
 }
+if k_i > 0 and exp_no_adapt == "1":
+    obj["export_no_adaptive_verification"] = True
 if b12x_env:
     obj["b12x_env"] = b12x_env
 print(json.dumps(obj, sort_keys=True, separators=(",", ":")))
